@@ -62,8 +62,19 @@
   const SRC_MARKS = { inferred: "△ 推断", AI提炼: "〇 提炼", AI推断: "△ 推断" };
   const srcMark = (s) =>
     SRC_MARKS[s] ? ` <span style="font-size:10px;color:#9499a0;font-weight:400">${SRC_MARKS[s]}</span>` : "";
+  // markdown 导出用纯文本来源标记
+  const SRC_LABELS = { inferred: "（推断）", AI提炼: "（提炼）", AI推断: "（推断）" };
+  const srcLabel = (s) => SRC_LABELS[s] || "";
   const legacyMark = (p) =>
     p.paragraph_id ? "" : ' <span style="font-size:10px;color:#9499a0;font-weight:400">旧版</span>';
+
+  // 由 paragraph_ids 反查精读文稿段落得到时间区间
+  const timeOf = (ids) => {
+    if (!ids?.length) return null;
+    const list = (docSegments || []).filter((p) => ids.includes(p.paragraph_id));
+    if (!list.length) return null;
+    return { time: Math.min(...list.map((p) => p.start)), end: Math.max(...list.map((p) => p.end)) };
+  };
 
   function subsHtml() {
     if (!subs.length)
@@ -135,6 +146,96 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 30000);
   }
 
+  function exportOutlineMarkdown() {
+    if (!outlineNodes) return;
+    const info = lastInfo || {};
+    const lines = [
+      `# ${info.part || "核心纲要"}`,
+      ``,
+      `> 课程：${info.title || ""}`,
+      `> 导出时间：${new Date().toLocaleString()}`,
+      ``,
+    ];
+    const timeRange = (ids) => {
+      const t = timeOf(ids);
+      return t ? ` \`(${fmt(t.time)}–${fmt(t.end)})\`` : "";
+    };
+    if (Array.isArray(outlineNodes)) {
+      // 旧数据兼容
+      outlineNodes.forEach((n) => {
+        lines.push(
+          `## ${n.title}${n.time !== undefined ? ` \`(${fmt(n.time)}–${fmt(n.end || n.time)})\`` : ""}${srcLabel(n.source)}`,
+        );
+        lines.push("");
+        (n.content || "").split("\n").forEach((p) => p.trim() && lines.push(p.trim()));
+        lines.push("");
+      });
+    } else {
+      const s = outlineNodes;
+      if (s.one_sentence_summary) {
+        lines.push("## 一句话概括", "", s.one_sentence_summary, "");
+      }
+      if (s.core_questions?.length) {
+        lines.push("## 核心问题", "");
+        s.core_questions.forEach((q) => {
+          lines.push(
+            `- ${q.importance === "primary" ? "**[核心]** " : ""}${q.question}${timeRange(q.paragraph_ids)}${srcLabel(q.source_type)}`,
+          );
+        });
+        lines.push("");
+      }
+      if (s.argument_structure?.nodes?.length) {
+        lines.push("## 论证结构", "");
+        if (s.argument_structure.description) {
+          lines.push(`> ${s.argument_structure.description}`, "");
+        }
+        s.argument_structure.nodes.forEach((n, i) => {
+          lines.push(
+            `### ${i + 1}. ${n.title}${NODE_TYPE_LABELS[n.node_type] ? ` [${NODE_TYPE_LABELS[n.node_type]}]` : ""}${timeRange(n.paragraph_ids)}${srcLabel(n.source_type)}`,
+          );
+          if (n.content) {
+            lines.push("");
+            n.content.split("\n").forEach((p) => p.trim() && lines.push(p.trim()));
+          }
+          lines.push("");
+        });
+      }
+      if (s.key_concepts?.length) {
+        lines.push("## 关键概念", "");
+        s.key_concepts.forEach((k) => {
+          lines.push(`- **${k.name}**${timeRange(k.paragraph_ids)}`);
+          const parts = [];
+          if (k.explanation) parts.push(k.explanation);
+          if (k.distinction) parts.push(`辨析：${k.distinction}`);
+          parts.forEach((p) => p.split("\n").forEach((l) => l.trim() && lines.push(`  ${l.trim()}`)));
+          lines.push("");
+        });
+      }
+      if (s.key_judgments?.length) {
+        lines.push("## 关键判断", "");
+        s.key_judgments.forEach((j) => {
+          lines.push(`- ${j.content}${timeRange(j.paragraph_ids)}${srcLabel(j.source_type)}`);
+        });
+        lines.push("");
+      }
+      if (s.misunderstanding_points?.length) {
+        lines.push("## 易误解点", "");
+        s.misunderstanding_points.forEach((m) => {
+          lines.push(`- **${m.description}**${timeRange(m.paragraph_ids)}`);
+          if (m.clarification) lines.push(`  澄清：${m.clarification}`);
+          lines.push("");
+        });
+      }
+    }
+    const md = lines.join("\n");
+    const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${(info.part || "keban-outline").replace(/[\\/:*?"<>|]/g, "_")}.md`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  }
+
   function outlineItemHtml(item) {
     return `
       <div class="doc-line">
@@ -159,13 +260,6 @@
   };
 
   function outlineStructuredHtml(s) {
-    const paragraphs = docSegments || [];
-    const timeOf = (ids) => {
-      if (!ids?.length) return null;
-      const list = paragraphs.filter((p) => ids.includes(p.paragraph_id));
-      if (!list.length) return null;
-      return { time: Math.min(...list.map((p) => p.start)), end: Math.max(...list.map((p) => p.end)) };
-    };
     const mk = (title, content, ids, badge, source) => {
       const t = timeOf(ids);
       return { title, content, badge, source, time: t ? t.time : null, end: t ? t.end : null };
@@ -212,7 +306,7 @@
 
   function outlineLegacyHtml(nodes) {
     return `
-      <div class="card-meta">AI 提炼 · 点击「观看」定位 <button class="btn" id="regenOutline" type="button">重新生成</button></div>
+      <div class="card-meta">AI 提炼 · 点击「观看」定位 <button class="btn" id="regenOutline" type="button">重新生成</button> <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
       ${nodes
         .map(
           (n) => `
@@ -234,7 +328,7 @@
       </div>`;
     if (Array.isArray(outlineNodes)) return outlineLegacyHtml(outlineNodes); // 旧数据兼容
     return `
-      <div class="card-meta">AI 提炼 · 点击「观看」定位 <button class="btn" id="regenOutline" type="button">重新生成</button></div>
+      <div class="card-meta">AI 提炼 · 点击「观看」定位 <button class="btn" id="regenOutline" type="button">重新生成</button> <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
       ${outlineStructuredHtml(outlineNodes)}`;
   }
 
@@ -387,6 +481,7 @@
     if (e.target.closest("#uploadSrt")) uploadSrtFlow();
     if (e.target.closest("#dlVideo")) dlVideoFlow();
     if (e.target.closest("#exportDoc")) exportMarkdown();
+    if (e.target.closest("#exportOutline")) exportOutlineMarkdown();
   });
 
   el("modeBar").addEventListener("click", (e) => {
