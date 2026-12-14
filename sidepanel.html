@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        height: 100%;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+        font:
+          14px/1.65 -apple-system,
+          "PingFang SC",
+          "Microsoft YaHei",
+          sans-serif;
+        color: #1a1a1d;
+      }
+      .head {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 14px;
+        border-bottom: 1px solid #e5e6e8;
+      }
+      .logo {
+        font-weight: 700;
+        font-size: 14px;
+      }
+      .video {
+        font-size: 12px;
+        color: #666;
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .status {
+        font-size: 11px;
+        color: #257de0;
+        background: #eaf3fd;
+        padding: 2px 8px;
+        border-radius: 4px;
+        flex: none;
+      }
+      .btn {
+        font-size: 12px;
+        color: #257de0;
+        background: #eaf3fd;
+        padding: 4px 10px;
+        border-radius: 6px;
+        border: none;
+        cursor: pointer;
+        flex: none;
+        white-space: nowrap;
+      }
+      .btn:hover {
+        background: #d8e9fb;
+      }
+      .tabbar {
+        flex: none;
+        display: flex;
+        gap: 4px;
+        padding: 8px 12px;
+      }
+      .tabbar .tab {
+        flex: 1;
+        padding: 6px 0;
+        text-align: center;
+        font-size: 13px;
+        border-radius: 6px;
+        border: none;
+        background: #f1f2f3;
+        cursor: pointer;
+      }
+      .tabbar .tab.active {
+        background: #eaf3fd;
+        color: #257de0;
+        font-weight: 600;
+      }
+      .body {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 8px 12px 16px;
+      }
+      .line {
+        display: flex;
+        gap: 8px;
+        padding: 4px 8px;
+        border-radius: 6px;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .line:hover {
+        background: #f6f7f8;
+      }
+      .line.active {
+        background: #eaf3fd;
+      }
+      .line.active .text {
+        color: #257de0;
+        font-weight: 600;
+      }
+      .time {
+        flex: none;
+        font-size: 11px;
+        color: #9499a0;
+        font-variant-numeric: tabular-nums;
+      }
+      .empty {
+        padding: 20px;
+        font-size: 12px;
+        color: #9499a0;
+        text-align: center;
+      }
+      .card {
+        border: 1px solid #e5e6e8;
+        border-radius: 8px;
+        padding: 12px 14px;
+        margin-bottom: 12px;
+      }
+      .card-head {
+        font-size: 14px;
+        font-weight: 600;
+        margin-bottom: 4px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .card-head .btn {
+        padding: 2px 10px;
+        font-size: 11px;
+      }
+      .card-meta {
+        font-size: 11px;
+        color: #9499a0;
+        margin-bottom: 8px;
+      }
+      .card-body {
+        font-size: 13px;
+        color: #333;
+        line-height: 1.75;
+      }
+      .doc-line {
+        padding: 8px 10px;
+        border-radius: 6px;
+      }
+      .doc-line:hover {
+        background: #f6f7f8;
+      }
+      .doc-title {
+        font-size: 13px;
+        font-weight: 600;
+      }
+      .watch {
+        font-size: 11px;
+        color: #257de0;
+        background: #eaf3fd;
+        padding: 1px 8px;
+        border-radius: 6px;
+        border: none;
+        cursor: pointer;
+      }
+      .watch:hover {
+        background: #d8e9fb;
+      }
+      /* 字幕行：看点按钮默认隐藏，悬停该行才出现（doc-line 的按钮不受影响） */
+      .line .watch {
+        visibility: hidden;
+      }
+      .line:hover .watch {
+        visibility: visible;
+      }
+      .doc-body {
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        white-space: pre-wrap;
+      }
+      .doc-line.expanded .doc-body {
+        display: block;
+        -webkit-line-clamp: none;
+        overflow: visible;
+      }
+      .chapter-title {
+        font-size: 13px;
+        font-weight: 600;
+        margin: 10px 0 4px;
+        color: #257de0;
+      }
+      .gen-area {
+        text-align: center;
+        padding: 16px 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="head">
+      <span class="logo">课伴</span>
+      <span class="video" id="video">未识别视频</span>
+      <span class="status" id="status">待识别</span>
+      <button class="btn" id="layoutSwitch" type="button">⇄ 学习</button>
+    </div>
+    <div class="tabbar" id="modeBar">
+      <button class="tab active" data-mode="follow" type="button">跟读</button>
+      <button class="tab" data-mode="overview" type="button">纲要</button>
+    </div>
+    <div class="tabbar" id="tabBar" style="display: none">
+      <button class="tab active" data-tab="sub" type="button">字幕</button>
+      <button class="tab" data-tab="doc" type="button">文稿</button>
+      <button class="tab" data-tab="outline" type="button">纲要</button>
+    </div>
+    <div class="body" id="body"></div>
+    <script src="sidepanel.js"></script>
+  </body>
+</html>

@@ -1,0 +1,268 @@
+// 课伴管线测试：stub 模式校验格式契约与程序侧控制；设 DEEPSEEK_API_KEY 跑真实 LLM 集成
+// 用法：npm test（stub） | DEEPSEEK_API_KEY=xxx npm run test:real
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const EXT = path.join(__dirname, "..");
+const REAL = !!process.env.DEEPSEEK_API_KEY;
+
+// ---------- 加载扩展脚本（IIFE + window stub） ----------
+const win = {};
+function load(name) {
+  const code = fs.readFileSync(path.join(EXT, name), "utf8");
+  new Function("window", "chrome", code)(win, {});
+}
+load("llm.js");
+load("prompts.js");
+load("pipeline.js");
+const P = win.kebanPipeline;
+
+// ---------- LLM stub / 真实调用 ----------
+function idsFrom(user) {
+  return [...user.matchAll(/\[(s\d+)\]/g)].map((m) => m[1]);
+}
+function firstItemText(user) {
+  const m = user.match(/\[s\d+\]\s*(.+)/);
+  return m ? m[1] : "";
+}
+function parseArticle(user) {
+  const start = user.indexOf("精读文稿：\n");
+  if (start === -1) return [];
+  return JSON.parse(user.slice(start + "精读文稿：\n".length, user.lastIndexOf("]") + 1));
+}
+const docFixture = (user, retry) => {
+  const ids = idsFrom(user);
+  const base = {
+    paragraphs: [
+      {
+        paragraph_id: "p001",
+        title: "测试段落一",
+        content: firstItemText(user) || "内容一。",
+        source_segment_ids: ids.slice(0, 2),
+      },
+      { paragraph_id: "p002", title: "测试段落二", content: "内容二。", source_segment_ids: ids.slice(2) },
+    ],
+    corrections_applied: [
+      {
+        source_segment_id: ids[0],
+        original_text: "原词",
+        corrected_text: "修正词",
+        error_type: "asr_error",
+        confidence: "high",
+        reason: "测试",
+      },
+      {
+        source_segment_id: ids[1],
+        original_text: "低置信词",
+        corrected_text: "改词",
+        error_type: "proper_noun",
+        confidence: "low",
+        reason: "测试",
+      },
+    ],
+    unresolved_items: [{ source_segment_ids: [ids[1]], original_text: "低置信词", confidence: "low", reason: "测试" }],
+    quality_report: {
+      preserves_original_order: true,
+      preserves_arguments: true,
+      preserves_examples: true,
+      contains_external_content: false,
+    },
+  };
+  if (!retry)
+    base.paragraphs.push({ paragraph_id: "p003", title: "空引用段", content: "应被重试。", source_segment_ids: [] });
+  return JSON.stringify(base);
+};
+const outlineFixture = (user, retry) => {
+  const article = parseArticle(user);
+  const ok = {
+    node_id: "n001",
+    title: "测试节点",
+    content: "节点内容",
+    node_type: "argument",
+    source_type: "explicit",
+    relation_to_previous: "sequence",
+    paragraph_ids: [article[0].paragraph_id],
+  };
+  const bad = { ...ok, node_id: "n002", paragraph_ids: ["p9999"] };
+  return JSON.stringify({
+    one_sentence_summary: "测试一句话概括",
+    course_position: { description: "unknown", source_type: "inferred", confidence: "low" },
+    core_questions: [
+      {
+        question_id: "q001",
+        question: "测试核心问题",
+        importance: "primary",
+        source_type: "explicit",
+        paragraph_ids: [article[0].paragraph_id],
+      },
+    ],
+    argument_structure: { structure_origin: "explicit", description: "测试结构", nodes: [retry ? ok : bad, ok] },
+    key_concepts: [
+      {
+        concept_id: "k001",
+        name: "测试概念",
+        explanation: "解释",
+        distinction: "区别",
+        paragraph_ids: [article[1].paragraph_id],
+      },
+    ],
+    key_judgments: [
+      { judgment_id: "j001", content: "测试判断", source_type: "explicit", paragraph_ids: [article[1].paragraph_id] },
+    ],
+    misunderstanding_points: [
+      { description: "测试误解", clarification: "辨析", paragraph_ids: [article[0].paragraph_id] },
+    ],
+    quality_report: { invented_structure: false, unresolved_items: [] },
+  });
+};
+const legacyFixture = (user) => {
+  const ids = idsFrom(user);
+  return JSON.stringify({
+    nodes: [{ title: "旧版节点", content: "旧内容", source: "AI推断", source_segment_ids: ids.slice(0, 2) }],
+  });
+};
+
+win.kebanLLM.chat = REAL
+  ? async (system, user) => {
+      const resp = await fetch("https://api.deepseek.com/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + process.env.DEEPSEEK_API_KEY },
+        body: JSON.stringify({
+          model: "deepseek-v4-flash",
+          temperature: 0.3,
+          max_tokens: 16384,
+          messages: [
+            { role: "system", content: system },
+            { role: "user", content: user },
+          ],
+        }),
+      });
+      if (!resp.ok) throw new Error("LLM " + resp.status + " " + (await resp.text()).slice(0, 200));
+      return (await resp.json()).choices?.[0]?.message?.content || "";
+    }
+  : async (system, user) => {
+      const retry = user.includes("重新输出完整 JSON") || user.includes("无效 paragraph_id");
+      if (system.includes("任务：生成精读文稿")) return docFixture(user, retry);
+      if (system.includes("任务：生成核心纲要")) return outlineFixture(user, retry);
+      if (system.includes("课程结构分析引擎")) return legacyFixture(user);
+      throw new Error("stub: 未知任务");
+    };
+
+// ---------- 测试数据 ----------
+const INPUT = path.join(__dirname, "..", "..", "pipeline_output", "01_1.1 课程简介（一）_中文_clean.txt");
+const items = [];
+for (const line of fs.readFileSync(INPUT, "utf8").split("\n")) {
+  const m = line.match(/^\[(\d+):(\d+)\]\s*(.+)/);
+  if (m) items.push({ t: +m[1] * 60 + +m[2], text: m[3] });
+}
+const bigItems = Array.from({ length: 600 }, (_, i) => ({ t: i, text: "这是用来触发分块调用的句子内容，".repeat(3) })); // ~12000 字
+const bigArticle = Array.from({ length: 80 }, (_, i) => ({
+  paragraph_id: "p" + String(i + 1).padStart(3, "0"),
+  title: `段${i + 1}`,
+  content: "段落正文内容，".repeat(40),
+})); // JSON ~13000 字
+const COURSE = "《共产党宣言》导读";
+const stubOnly = (cond, name) => {
+  if (!REAL) assert(cond, name);
+}; // fixture 专属断言仅 stub 模式
+
+// ---------- 测试 ----------
+test("JSON 提取兜底（格式瑕疵/多余闭合/截断）", () => {
+  assert.equal(win.kebanLLM.extractJson('{"a" "b", "c": [1, 2,], d: 3}').a, "b"); // 缺冒号/尾逗号/未引号键
+  assert.equal(win.kebanLLM.extractJson('{"a":1} }').a, 1); // 多余闭合
+  assert.deepEqual(win.kebanLLM.extractJson('{"a":1,"b":['), { a: 1, b: [] }); // 截断补全
+  assert.equal(win.kebanLLM.extractJson('```json\n{"a": 1}\n``` 解释文字').a, 1); // 代码围栏 + 尾随文本
+});
+
+test("精读文稿生成（单次调用）", async () => {
+  const doc = await P.generateDocument("测试视频", items, COURSE);
+  assert.ok(doc.segments.length >= 2, "segments ≥ 2");
+  const idCount = items.length;
+  for (const s of doc.segments) {
+    assert.match(s.paragraph_id, /^p\d{3}$/);
+    assert.ok(s.title && s.content, "title/content 非空");
+    assert.ok(s.source_segment_ids.length, "source_segment_ids 非空");
+    assert.ok(
+      s.source_segment_ids.every((id) => /^s\d{4}$/.test(id) && +id.slice(1) <= idCount),
+      "引用存在且 ≤ 输入条数",
+    );
+    assert.ok(Number.isFinite(s.start) && Number.isFinite(s.end) && s.end >= s.start, "start/end 为程序反查数字");
+  }
+  assert.ok(
+    doc.meta.corrections_applied.every((c) => c.confidence === "high" && c.source === "llm"),
+    "corrections 全 high 且 source=llm",
+  );
+  stubOnly(doc.meta.corrections_applied.length >= 1, "corrections ≥ 1（llm high）");
+  stubOnly(
+    doc.meta.unresolved_items.some((u) => u.original_text === "低置信词"),
+    "low 置信纠错转入 unresolved",
+  );
+  assert.equal(doc.meta.quality_report.all_paragraphs_have_source_ids, true, "quality_report 全段有引用");
+});
+
+test("长视频分块（多批次调用 + 拼接）", async () => {
+  const doc = await P.generateDocument("测试", bigItems, "测试课程");
+  stubOnly(doc.segments.length >= 4, "分块输出 ≥ 4 段"); // 真实模式占位输入下分段数量不定
+  assert.ok(
+    doc.segments.every((s) => s.source_segment_ids.length),
+    "分块段落引用有效",
+  );
+});
+
+test("核心纲要（基于精读文稿，新结构）", async () => {
+  const doc = await P.generateDocument("测试视频", items, COURSE);
+  const outline = await P.generateOutline("测试视频", items, doc.segments, COURSE);
+  assert.ok(outline.one_sentence_summary, "one_sentence_summary 非空");
+  assert.ok(
+    outline.core_questions.every((q) => /^q\d{3}$/.test(q.question_id)),
+    "core_questions id 重编号",
+  );
+  stubOnly(
+    outline.core_questions.length === 1 && outline.core_questions[0].question_id === "q001",
+    "core_questions 重编号 q001",
+  );
+  assert.ok(
+    outline.argument_structure.nodes.every((n) => /^n\d{3}$/.test(n.node_id)),
+    "node_id 重编号 n001..",
+  );
+  stubOnly(outline.argument_structure.nodes.length === 2, "无效引用节点已丢弃（2 保留）");
+  const docIds = new Set(doc.segments.map((s) => s.paragraph_id));
+  assert.ok(
+    outline.argument_structure.nodes.every((n) => n.paragraph_ids.every((id) => docIds.has(id))),
+    "paragraph_ids 全部存在",
+  );
+  assert.ok(
+    outline.key_concepts.every((k) => /^k\d{3}$/.test(k.concept_id)),
+    "key_concepts id 重编号",
+  );
+  assert.ok(
+    outline.key_judgments.every((j) => /^j\d{3}$/.test(j.judgment_id)),
+    "key_judgments id 重编号",
+  );
+  assert.ok(Array.isArray(outline.misunderstanding_points), "misunderstanding_points 数组");
+});
+
+test("长文稿分块（核心纲要合并）", async () => {
+  const outline = await P.generateOutline("测试", bigItems, bigArticle, "测试课程");
+  assert.ok(Array.isArray(outline.argument_structure.nodes), "分块纲要结构完整");
+  stubOnly(outline.argument_structure.nodes.length >= 2, "分块纲要节点合并 ≥ 2"); // 真实模式占位输入模型可能合法拒绝
+  stubOnly(outline.core_questions.length >= 1, "分块核心问题保留");
+});
+
+test("无文稿回退（节点数组 + 程序反查时间）", async () => {
+  const legacy = await P.generateOutline("测试视频", items, null, COURSE);
+  assert.ok(Array.isArray(legacy) && legacy.length > 0, "回退输出节点数组");
+  stubOnly(legacy[0].title === "旧版节点", "回退节点标题保留");
+  assert.ok(
+    legacy.every((n) => n.title && n.content && (n.source === "explicit" || n.source === "inferred")),
+    "回退节点 source 二态",
+  );
+  assert.ok(
+    legacy.every((n) => Number.isFinite(n.time) && Number.isFinite(n.end) && n.time >= 0),
+    "回退时间由程序反查",
+  );
+});

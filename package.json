@@ -1,0 +1,20 @@
+{
+  "name": "keban-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "课伴 Chrome 扩展（B 站课程学习辅助：精读文稿 + 核心纲要）",
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "test:real": "node --test",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.3"
+  }
+}

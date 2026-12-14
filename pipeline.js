@@ -1,0 +1,418 @@
+// 课伴内容管线（ADR 0001）：字幕清洗 → 分块 → 精读文稿 → 核心纲要 → 课程纲要
+// 程序侧控制：segment_id 溯源、时间戳程序反查、引用校验、纠错分层（LLM 推断）、长视频分块
+(() => {
+  const FILLERS = ["那么", "当然", "就是说", "嗯", "啊", "呃", "对吧", "所以说", "然后"];
+  const FILLER_RE = new RegExp("^(?:" + FILLERS.join("|") + ")+");
+  const MAX_CALL_CHARS = 9000; // 单次 LLM 调用输入上限（字符），超过则分块多次调用
+  const OVERLAP_CHARS = 300; // 阶段1分块调用间重叠（字符），保持块间论证连续
+  const OVERLAP_PARAGRAPHS = 2; // 阶段2分块重叠段落数
+  const P = window.kebanPrompts; // 提示词模板（prompts.js）
+
+  // ---------- 字幕清洗：仅去行首语气词（纠错由 LLM 按课程上下文推断，程序不做确定性替换） ----------
+  function cleanText(text) {
+    return text.replace(FILLER_RE, "");
+  }
+  function cleanItems(items) {
+    const cleaned = [];
+    for (const x of items) {
+      const t = cleanText(x.text);
+      if (t) cleaned.push({ t: x.t, text: t });
+    }
+    return cleaned;
+  }
+
+  // ---------- segment 索引与时间反查：模型只引用 id，时间戳由程序计算 ----------
+  function buildSegmentIndex(items) {
+    return items.map((x, i) => ({ id: "s" + String(i + 1).padStart(4, "0"), t: x.t, text: x.text }));
+  }
+  function resolveTimeRange(ids, index) {
+    const hits = index.filter((x) => ids.includes(x.id));
+    if (!hits.length) return null;
+    return { start: Math.min(...hits.map((x) => x.t)), end: Math.max(...hits.map((x) => x.t)) };
+  }
+  function formatItems(items) {
+    return items.map((x) => `[${x.id}] ${x.text}`).join("\n");
+  }
+
+  // ---------- 语义分块（保留：停顿 4s 切分 + 3000 字上限；分块调用由 groupBatches 处理） ----------
+  function chunk(items) {
+    const blocks = [];
+    let cur = [items[0]];
+    for (const r of items.slice(1)) {
+      if (r.t - cur[cur.length - 1].t > 4) {
+        blocks.push(cur);
+        cur = [r];
+      } else {
+        cur.push(r);
+      }
+    }
+    blocks.push(cur);
+    const out = [];
+    for (const b of blocks) {
+      const chars = b.reduce((s, x) => s + x.text.length, 0);
+      if (chars <= 3000 || b.length <= 1) {
+        out.push(b);
+        continue;
+      }
+      const per = Math.ceil(b.length / 2);
+      for (let i = 0; i < b.length; i += per) out.push(b.slice(i, i + per));
+    }
+    return out;
+  }
+
+  // 分块批次：按字符上限合并，组间重叠上一组尾部（保证块边界论证连续）
+  function groupBatches(blocks, limit, overlapChars) {
+    const batches = [];
+    let cur = [],
+      curChars = 0;
+    for (const b of blocks) {
+      const chars = b.reduce((s, x) => s + x.text.length, 0);
+      if (cur.length && curChars + chars > limit) {
+        batches.push(cur);
+        const tail = [];
+        let tailChars = 0;
+        for (let i = cur.length - 1; i >= 0 && tailChars < overlapChars; i--) {
+          tail.unshift(cur[i]);
+          tailChars += cur[i].text.length;
+        }
+        cur = [...tail];
+        curChars = tailChars;
+      }
+      cur.push(...b);
+      curChars += chars;
+    }
+    if (cur.length) batches.push(cur);
+    return batches;
+  }
+
+  // ---------- 提示词模板（prompts.js：SYSTEM_BASE / DOC_SYSTEM / OUTLINE_SYSTEM / LEGACY_OUTLINE_SYSTEM） ----------
+
+  // JSON 解析失败（输出截断/格式损坏）时重试一次，提示压缩输出
+  async function chatJson(system, user, extraHint) {
+    let json;
+    try {
+      json = window.kebanLLM.extractJson(await window.kebanLLM.chat(system, user));
+    } catch {
+      const hint =
+        (extraHint ? extraHint + "；" : "") +
+        "上一轮输出 JSON 无法解析（格式错误或截断），请重新输出合法完整的 JSON：确保属性名后冒号、逗号正确，内容保持紧凑，不要省略任何引用";
+      json = window.kebanLLM.extractJson(await window.kebanLLM.chat(system, user + "\n\n" + hint));
+    }
+    return json;
+  }
+
+  async function callDocLLM(videoTitle, courseTitle, items, hint) {
+    const json = await chatJson(
+      P.DOC_SYSTEM,
+      `视频标题：${videoTitle}\n\n课程名称：${courseTitle || "（未知）"}\n\n字幕内容：\n${formatItems(items)}${hint ? "\n\n" + hint : ""}`,
+    );
+    if (!Array.isArray(json.paragraphs) || !json.paragraphs.length) throw new Error("LLM 输出格式异常");
+    return json;
+  }
+
+  // 段落引用校验：source_segment_ids 必须真实存在；非法/缺失字段的段落丢弃，空引用段落触发重试
+  function validateParagraphs(json, index, strict) {
+    const valid = new Set(index.map((x) => x.id));
+    const mapped = (json.paragraphs || [])
+      .map((p) => ({ ...p, source_segment_ids: (p.source_segment_ids || []).filter((id) => valid.has(id)) }))
+      .filter((p) => p.title && p.content);
+    const bad = mapped.filter((p) => !p.source_segment_ids.length);
+    if (!strict && bad.length) return { ok: false, badCount: bad.length };
+    const good = mapped.filter((p) => p.source_segment_ids.length);
+    if (!good.length) throw new Error("段落引用校验失败");
+    return { ok: true, paragraphs: good };
+  }
+
+  async function generateDocument(videoTitle, items, courseTitle) {
+    const cleaned = cleanItems(items);
+    if (!cleaned.length) throw new Error("无有效字幕内容");
+    const index = buildSegmentIndex(cleaned);
+    const totalChars = index.reduce((s, x) => s + x.text.length, 0);
+    const batches = totalChars <= MAX_CALL_CHARS ? [index] : groupBatches(chunk(index), MAX_CALL_CHARS, OVERLAP_CHARS);
+    // 每批：LLM 生成 → 引用校验（失败重试一次）→ 收集
+    const results = [];
+    for (const batch of batches) {
+      let json = await callDocLLM(videoTitle, courseTitle, batch);
+      let v = validateParagraphs(json, index, false);
+      if (!v.ok) {
+        json = await callDocLLM(
+          videoTitle,
+          courseTitle,
+          batch,
+          `上一轮有 ${v.badCount} 个段落的 source_segment_ids 为空，请为每段关联真实存在的 segment_id 后重新输出完整 JSON`,
+        );
+        v = validateParagraphs(json, index, true);
+      }
+      results.push({ paragraphs: v.paragraphs, json });
+    }
+    // 合并：段落重编号、纠错只收 high、medium/low 转 unresolved、quality_report 逐项合并
+    const validSet = new Set(index.map((x) => x.id));
+    let n = 0;
+    const segments = [];
+    const correctionsApplied = [];
+    const unresolved = [];
+    const q = {
+      preserves_original_order: true,
+      preserves_arguments: true,
+      preserves_examples: true,
+      contains_external_content: false,
+    };
+    for (const r of results) {
+      for (const p of r.paragraphs) {
+        const t = resolveTimeRange(p.source_segment_ids, index);
+        segments.push({
+          paragraph_id: "p" + String(++n).padStart(3, "0"),
+          title: p.title,
+          content: p.content,
+          source_segment_ids: p.source_segment_ids,
+          start: t ? t.start : 0,
+          end: t ? t.end : 0,
+        });
+      }
+      for (const c of r.json.corrections_applied || []) {
+        if (c.confidence === "high" && c.source_segment_id && validSet.has(c.source_segment_id)) {
+          correctionsApplied.push({ ...c, source: "llm" });
+        } else if (c.original_text) {
+          unresolved.push({
+            source_segment_ids: c.source_segment_id && validSet.has(c.source_segment_id) ? [c.source_segment_id] : [],
+            original_text: c.original_text,
+            possible_interpretations: [],
+            confidence: c.confidence === "high" ? "medium" : c.confidence || "low",
+            reason: "LLM 纠错置信度不足，保留原表达待核实",
+          });
+        }
+      }
+      for (const u of r.json.unresolved_items || []) {
+        if (!u.original_text) continue;
+        unresolved.push({ ...u, source_segment_ids: (u.source_segment_ids || []).filter((id) => validSet.has(id)) });
+      }
+      const qr = r.json.quality_report || {};
+      q.preserves_original_order = q.preserves_original_order && qr.preserves_original_order !== false;
+      q.preserves_arguments = q.preserves_arguments && qr.preserves_arguments !== false;
+      q.preserves_examples = q.preserves_examples && qr.preserves_examples !== false;
+      q.contains_external_content = q.contains_external_content || !!qr.contains_external_content;
+    }
+    q.all_paragraphs_have_source_ids = segments.every((s) => s.source_segment_ids.length);
+    return {
+      segments,
+      meta: {
+        corrections_applied: correctionsApplied,
+        unresolved_items: unresolved,
+        quality_report: q,
+        prompt_version: P.PROMPT_VERSION,
+      },
+    };
+  }
+
+  // ---------- 阶段 2：核心纲要生成（基于精读文稿，不重塞 SRT） ----------
+
+  // 新/旧文稿统一为 {paragraph_id, title, content}；旧文稿（无 paragraph_id）程序补编号
+  function normalizeDocumentForOutline(document) {
+    if (!document || !document.length) return null;
+    return document.map((p, i) => ({
+      paragraph_id: p.paragraph_id || "p" + String(i + 1).padStart(3, "0"),
+      title: p.title || "",
+      content: p.content || p.body || "",
+    }));
+  }
+
+  async function callOutlineLLM(videoTitle, courseTitle, article, hint) {
+    const json = await chatJson(
+      P.OUTLINE_SYSTEM,
+      `视频标题：${videoTitle}\n\n课程名称：${courseTitle || "（未知）"}\n\n精读文稿：\n${JSON.stringify(article)}${hint ? "\n\n" + hint : ""}`,
+    );
+    if (!json.argument_structure || !Array.isArray(json.argument_structure.nodes)) throw new Error("LLM 输出格式异常");
+    return json;
+  }
+
+  // 引用校验：paragraph_ids 必须全部存在于输入文稿；非法条目丢弃
+  function validateOutline(json, article) {
+    const valid = new Set(article.map((p) => p.paragraph_id));
+    const filter = (list) =>
+      (list || []).filter(
+        (x) =>
+          x && Array.isArray(x.paragraph_ids) && x.paragraph_ids.length && x.paragraph_ids.every((id) => valid.has(id)),
+      );
+    const out = { ...json };
+    out.core_questions = filter(out.core_questions);
+    out.argument_structure = {
+      ...(out.argument_structure || {}),
+      nodes: filter(out.argument_structure.nodes),
+    };
+    out.key_concepts = filter(out.key_concepts);
+    out.key_judgments = filter(out.key_judgments);
+    out.misunderstanding_points = filter(out.misunderstanding_points);
+    return out;
+  }
+
+  // id 重编号（跨分块合并后统一）
+  function renumberOutline(json) {
+    const out = { ...json, argument_structure: { ...(json.argument_structure || {}) } };
+    out.core_questions = (out.core_questions || []).map((x, i) => ({
+      ...x,
+      question_id: "q" + String(i + 1).padStart(3, "0"),
+    }));
+    out.argument_structure.nodes = (out.argument_structure.nodes || []).map((x, i) => ({
+      ...x,
+      node_id: "n" + String(i + 1).padStart(3, "0"),
+    }));
+    out.key_concepts = (out.key_concepts || []).map((x, i) => ({
+      ...x,
+      concept_id: "k" + String(i + 1).padStart(3, "0"),
+    }));
+    out.key_judgments = (out.key_judgments || []).map((x, i) => ({
+      ...x,
+      judgment_id: "j" + String(i + 1).padStart(3, "0"),
+    }));
+    out.misunderstanding_points = (out.misunderstanding_points || []).map((x, i) => ({
+      ...x,
+      misunderstanding_id: "m" + String(i + 1).padStart(3, "0"),
+    }));
+    return out;
+  }
+
+  function mergeOutlines(a, b) {
+    const dedupe = (arr, key) => {
+      const seen = new Set();
+      return (arr || []).filter((x) => {
+        const k = String(x[key] || "").trim();
+        if (!k || seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+    };
+    return {
+      one_sentence_summary: a.one_sentence_summary || b.one_sentence_summary || "",
+      course_position: b.course_position ||
+        a.course_position || { description: "unknown", source_type: "inferred", confidence: "low" },
+      core_questions: dedupe([...(a.core_questions || []), ...(b.core_questions || [])], "question"),
+      argument_structure: {
+        structure_origin: a.argument_structure.structure_origin || "inferred",
+        description: [a.argument_structure.description, b.argument_structure.description].filter(Boolean).join("；"),
+        nodes: [...(a.argument_structure.nodes || []), ...(b.argument_structure.nodes || [])],
+      },
+      key_concepts: dedupe([...(a.key_concepts || []), ...(b.key_concepts || [])], "name"),
+      key_judgments: dedupe([...(a.key_judgments || []), ...(b.key_judgments || [])], "content"),
+      misunderstanding_points: [...(a.misunderstanding_points || []), ...(b.misunderstanding_points || [])],
+      quality_report: {
+        invented_structure: !!(a.quality_report?.invented_structure || b.quality_report?.invented_structure),
+        unresolved_items: [
+          ...(a.quality_report?.unresolved_items || []),
+          ...(b.quality_report?.unresolved_items || []),
+        ],
+      },
+    };
+  }
+
+  async function generateOutline(videoTitle, items, document, courseTitle) {
+    const article = normalizeDocumentForOutline(document);
+    if (!article) return generateOutlineLegacy(videoTitle, items, courseTitle); // 无文稿时回退
+    const totalChars = JSON.stringify(article).length;
+    if (totalChars <= MAX_CALL_CHARS) {
+      let json = await callOutlineLLM(videoTitle, courseTitle, article);
+      let v = validateOutline(json, article);
+      const dropped =
+        (json.core_questions || []).length -
+        v.core_questions.length +
+        (json.argument_structure.nodes.length - v.argument_structure.nodes.length) +
+        ((json.key_concepts || []).length - v.key_concepts.length) +
+        ((json.key_judgments || []).length - v.key_judgments.length);
+      if (dropped > 0) {
+        json = await callOutlineLLM(
+          videoTitle,
+          courseTitle,
+          article,
+          "上一轮存在无效 paragraph_id，请只引用输入文稿中的段落",
+        );
+        v = validateOutline(json, article);
+      }
+      return renumberOutline(v);
+    }
+    // 长文稿：按字符均分段落组，组间重叠末尾 2 段，逐组生成后合并
+    const groups = [];
+    let group = [],
+      chars = 0;
+    for (const p of article) {
+      const c = JSON.stringify(p).length;
+      if (group.length && chars + c > MAX_CALL_CHARS) {
+        groups.push(group);
+        group = [];
+        chars = 0;
+      }
+      group.push(p);
+      chars += c;
+    }
+    if (group.length) groups.push(group);
+    for (let i = 1; i < groups.length; i++) groups[i] = [...groups[i - 1].slice(-OVERLAP_PARAGRAPHS), ...groups[i]];
+    const merged = [];
+    for (const g of groups) merged.push(validateOutline(await callOutlineLLM(videoTitle, courseTitle, g), article));
+    return renumberOutline(merged.reduce(mergeOutlines));
+  }
+
+  // ---------- 阶段 2 回退：无精读文稿时直接基于字幕生成（同溯源原则：程序反查时间） ----------
+  function normSource(s) {
+    return s === "AI提炼" || s === "AI推断" || s === "inferred" ? "inferred" : "explicit";
+  }
+
+  async function generateOutlineLegacy(videoTitle, items, courseTitle) {
+    const clean = items.map((x) => ({ ...x, text: cleanText(x.text) })).filter((x) => x.text);
+    if (!clean.length) throw new Error("无有效字幕内容");
+    const index = buildSegmentIndex(clean);
+    const json = await chatJson(
+      P.LEGACY_OUTLINE_SYSTEM,
+      `视频标题：${videoTitle}\n\n课程名称：${courseTitle || "（未知）"}\n\n字幕内容：\n${formatItems(index)}`,
+    );
+    if (!Array.isArray(json.nodes) || !json.nodes.length) throw new Error("LLM 输出格式异常");
+    const valid = new Set(index.map((x) => x.id));
+    return json.nodes
+      .map((n) => ({ ...n, source_segment_ids: (n.source_segment_ids || []).filter((id) => valid.has(id)) }))
+      .filter((n) => n.title && n.content && n.source_segment_ids.length)
+      .map((n) => {
+        const t = resolveTimeRange(n.source_segment_ids, index);
+        return {
+          title: n.title,
+          content: n.content,
+          source: normSource(n.source),
+          source_segment_ids: n.source_segment_ids,
+          time: t ? t.start : 0,
+          end: t ? t.end : 0,
+        };
+      });
+  }
+
+  // ---------- SRT/VTT 字幕解析（无平台字幕时上传兜底） ----------
+  function parseSubtitleText(text) {
+    const lines = text.replace(/\r/g, "").split("\n");
+    const items = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i].trim();
+      const m = line.match(/^(\d{1,2}):(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[.,](\d{3})/);
+      if (m) {
+        const start = +m[1] * 3600 + +m[2] * 60 + +m[3];
+        i++;
+        const texts = [];
+        while (i < lines.length && lines[i].trim() !== "") {
+          const t = lines[i].trim();
+          if (/^\d+$/.test(t) || /-->/.test(t)) break;
+          texts.push(t.replace(/<[^>]+>/g, "")); // 去 VTT 标签
+          i++;
+        }
+        if (texts.length) items.push({ t: start, text: texts.join("") });
+        continue;
+      }
+      i++;
+    }
+    return items;
+  }
+
+  window.kebanPipeline = {
+    cleanText,
+    chunk,
+    parseSubtitleText,
+    buildSegmentIndex,
+    resolveTimeRange,
+    generateDocument,
+    generateOutline,
+  };
+})();

@@ -1,0 +1,63 @@
+# 课伴（keban）Chrome 扩展
+
+B 站高校公开课学习辅助：原始字幕 → **精读文稿**（整理后的授课讲稿）→ **核心纲要**（论证结构知识骨架）。全部本地处理，BYOK（自带 LLM API key，OpenAI 兼容接口，默认 deepseek-v4-flash）。
+
+## 加载方式
+
+Chrome `chrome://extensions` → 开发者模式 → 加载已解压的扩展程序 → 选择本目录。无构建步骤。
+
+首次使用在扩展设置页（`options.html`）配置 LLM API Key。
+
+## 目录结构
+
+```
+extension/
+  manifest.json      MV3 清单（content_scripts 加载顺序即依赖顺序）
+  db.js              IndexedDB 数据层（字幕/文稿/纲要，写时复制版本链）
+  llm.js             LLM 调用（OpenAI 兼容、BYOK）+ JSON 提取五级兜底
+  prompts.js         提示词模板（修改提示词只动这里，勿改 pipeline.js）
+  pipeline.js        内容管线（清洗 → 精读文稿 → 核心纲要，程序侧控制）
+  content.js         content script（页面识别、字幕获取、消息处理）
+  sidepanel.html/js  Side Panel UI（C 场景模式 / A 布局）
+  background.js      service worker 消息路由
+  options.html/js    设置页（API Key / base URL / model）
+  tests/             node:test 测试套件（stub 契约测试 + 真实 LLM 集成）
+```
+
+加载顺序：`db.js → llm.js → prompts.js → pipeline.js → content.js`（window 全局挂载，勿乱序）。
+
+## 开发命令
+
+```bash
+npm install        # 安装 devDependencies（eslint / prettier）
+npm test           # stub 模式契约测试（不调 LLM）
+npm run test:real  # 真实 LLM 集成测试（需 DEEPSEEK_API_KEY 环境变量）
+npm run lint       # ESLint 检查
+npm run format     # Prettier 格式化
+```
+
+## 管线设计要点（详见 ../../adr/0001-content-pipeline.md）
+
+- **溯源链**：字幕行预编号（s0001..）→ 精读文稿段落（paragraph_id + source_segment_ids）→ 核心纲要节点（paragraph_ids）；程序校验所有引用真实存在，非法引用丢弃并重试
+- **时间戳程序反查**：模型不输出时间，start/end 由程序按 id 从字幕索引计算（防幻觉）
+- **纠错分层**：LLM 按课程名 + 字幕上下文推断（课程无关、零维护）；high 采纳进文稿并记录 `corrections_applied`，medium/low 保留原样进 `unresolved_items`
+- **长内容分块**：输入超 9000 字符分块多次调用（块间重叠），结果程序拼接合并
+- **JSON 容错**：`llm.js` 的 `extractJson` 依次尝试——多结束位置、格式瑕疵修复（尾逗号/缺冒号/未引号键）、括号栈补全截断；失败时带上下文重试一次
+
+## 数据模型
+
+IndexedDB `keban` 库三个 store（按 `entityKey` 版本链，`isLatest` 标记最新）：
+
+| store             | 内容     | 结构                                                                                                                                                      |
+| ----------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `subtitles`       | 字幕     | `{items:[{t,text}], source}`                                                                                                                              |
+| `video_documents` | 精读文稿 | `{segments:[{paragraph_id,title,content,source_segment_ids,start,end}], meta:{corrections_applied,unresolved_items,quality_report,prompt_version,model}}` |
+| `video_analysis`  | 核心纲要 | `{nodes:{one_sentence_summary,course_position,core_questions,argument_structure,key_concepts,key_judgments,misunderstanding_points,quality_report}}`      |
+
+字幕更新时依赖项（文稿/纲要）自动置 stale，重新生成产生新版本，旧版本保留。
+
+## 决策与文档
+
+- 决策记录：`../../决策记录.md`（D1-D5：无 ASR / Side Panel / C 场景模式 / 无课程总览 / 无批量生成）
+- ADR：`../../adr/`（管线架构、插件架构、数据模型、接口契约）
+- PRD：`../../课伴产品需求文档（PRD）V0.6.md`

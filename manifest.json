@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "课伴",
+  "version": "0.1.0",
+  "description": "AI 听课助手：原始字幕、精读文稿、核心纲要三层次辅助 B 站视频课程学习",
+  "permissions": ["storage", "sidePanel", "tabs", "scripting"],
+  "host_permissions": [
+    "https://*.bilibili.com/*",
+    "https://*.hdslb.com/*",
+    "https://*.bilivideo.com/*",
+    "https://*.bilivideo.cn/*",
+    "https://api.deepseek.com/*"
+  ],
+  "options_page": "options.html",
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*.bilibili.com/*"],
+      "js": ["db.js", "llm.js", "prompts.js", "pipeline.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "课伴",
+    "default_icon": {}
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "icons": {}
+}
