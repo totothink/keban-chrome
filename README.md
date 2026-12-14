@@ -36,7 +36,7 @@ npm run lint       # ESLint 检查
 npm run format     # Prettier 格式化
 ```
 
-## 管线设计要点（详见 ../../adr/0001-content-pipeline.md）
+## 管线设计要点
 
 - **溯源链**：字幕行预编号（s0001..）→ 精读文稿段落（paragraph_id + source_segment_ids）→ 核心纲要节点（paragraph_ids）；程序校验所有引用真实存在，非法引用丢弃并重试
 - **时间戳程序反查**：模型不输出时间，start/end 由程序按 id 从字幕索引计算（防幻觉）
@@ -55,9 +55,3 @@ IndexedDB `keban` 库三个 store（按 `entityKey` 版本链，`isLatest` 标�
 | `video_analysis`  | 核心纲要 | `{nodes:{one_sentence_summary,course_position,core_questions,argument_structure,key_concepts,key_judgments,misunderstanding_points,quality_report}}`      |
 
 字幕更新时依赖项（文稿/纲要）自动置 stale，重新生成产生新版本，旧版本保留。
-
-## 决策与文档
-
-- 决策记录：`../../决策记录.md`（D1-D5：无 ASR / Side Panel / C 场景模式 / 无课程总览 / 无批量生成）
-- ADR：`../../adr/`（管线架构、插件架构、数据模型、接口契约）
-- PRD：`../../课伴产品需求文档（PRD）V0.6.md`
