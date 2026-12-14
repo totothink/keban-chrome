@@ -85,15 +85,17 @@
         <button class="btn" id="dlVideo" type="button">下载音频（转字幕）</button>
       </div>
       <div id="dlLinks"></div>`;
-    return subs
-      .map(
-        (s, i) =>
-          `<div class="line${i === activeIdx ? " active" : ""}">
+    return `
+      <div class="card-meta">共 ${subs.length} 条 <button class="btn" id="exportSrt" type="button">导出 SRT</button></div>
+      ${subs
+        .map(
+          (s, i) =>
+            `<div class="line${i === activeIdx ? " active" : ""}">
         <span class="time">${fmt(s.t)}</span><span class="text">${s.text}</span>
         <button class="watch" data-t="${s.t}" type="button">看点</button>
       </div>`,
-      )
-      .join("");
+        )
+        .join("")}`;
   }
 
   function docSegmentsHtml() {
@@ -232,6 +234,29 @@
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = `${(info.part || "keban-outline").replace(/[\\/:*?"<>|]/g, "_")}.md`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  }
+
+  // 字幕无 end 字段，结束时间取下一条起始；最后一条默认 +5s
+  function exportSrt() {
+    if (!subs.length) return;
+    const info = lastInfo || {};
+    const srtTime = (sec) => {
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = Math.floor(sec % 60);
+      const ms = Math.round((sec % 1) * 1000);
+      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
+    };
+    const blocks = subs.map((x, i) => {
+      const end = i + 1 < subs.length ? subs[i + 1].t : x.t + 5;
+      return `${i + 1}\n${srtTime(x.t)} --> ${srtTime(end)}\n${x.text}`;
+    });
+    const blob = new Blob([blocks.join("\n\n") + "\n"], { type: "application/x-subrip;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${(info.part || "keban-srt").replace(/[\\/:*?"<>|]/g, "_")}.srt`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 30000);
   }
@@ -482,6 +507,7 @@
     if (e.target.closest("#dlVideo")) dlVideoFlow();
     if (e.target.closest("#exportDoc")) exportMarkdown();
     if (e.target.closest("#exportOutline")) exportOutlineMarkdown();
+    if (e.target.closest("#exportSrt")) exportSrt();
   });
 
   el("modeBar").addEventListener("click", (e) => {
