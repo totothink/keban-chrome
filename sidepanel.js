@@ -32,8 +32,10 @@
     docActiveIdx = -1; // 换视频后重置段落高亮
     if (info?.ok) {
       lastInfo = info;
+      el("reloadPage").style.display = "none";
       el("video").textContent = `${info.part} · ${info.title}`;
       el("status").textContent = "已识别";
+      el("status").title = "";
       const r = await send({ type: "GET_SUBTITLES", bvid: info.bvid, cid: info.cid });
       if (r?.ok && r.subtitles?.length) {
         subs = r.subtitles;
@@ -52,6 +54,9 @@
         o?.ok && o.nodes && (Array.isArray(o.nodes) ? o.nodes.length : !!o.nodes.argument_structure) ? o.nodes : null;
     } else {
       el("status").textContent = info?.error || "未识别";
+      el("status").title = info?.error || "";
+      el("video").textContent = "未识别视频";
+      el("reloadPage").style.display = "";
       subs = [];
       docSegments = null;
       outlineNodes = null;
@@ -484,7 +489,8 @@
   }
 
   // ---------- 事件 ----------
-  el("body").addEventListener("click", (e) => {
+  // 委托挂 document：头部刷新按钮等元素在 #body 内容容器之外
+  document.addEventListener("click", (e) => {
     // 显性观看（不冒泡干扰文本选中）
     const tBtn = e.target.closest("[data-t]");
     if (tBtn) {
@@ -510,6 +516,12 @@
     if (e.target.closest("#exportDoc")) exportMarkdown();
     if (e.target.closest("#exportOutline")) exportOutlineMarkdown();
     if (e.target.closest("#exportSrt")) exportSrt();
+    if (e.target.closest("#reloadPage")) {
+      el("status").textContent = "正在刷新…";
+      chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
+        if (tab?.id) chrome.tabs.reload(tab.id);
+      });
+    }
   });
 
   el("modeBar").addEventListener("click", (e) => {

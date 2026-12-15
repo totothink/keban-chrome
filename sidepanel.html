@@ -33,11 +33,21 @@
       .logo {
         font-weight: 700;
         font-size: 14px;
+        flex: none;
+        white-space: nowrap;
+      }
+      .video-wrap {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 8px;
       }
       .video {
         font-size: 12px;
         color: #666;
-        flex: 1;
+        flex: 0 1 auto;
+        min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -49,6 +59,10 @@
         padding: 2px 8px;
         border-radius: 4px;
         flex: none;
+        max-width: 100px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
       .btn {
         font-size: 12px;
@@ -213,7 +227,10 @@
   <body>
     <div class="head">
       <span class="logo">课伴</span>
-      <span class="video" id="video">未识别视频</span>
+      <span class="video-wrap">
+        <span class="video" id="video">未识别视频</span>
+        <button class="btn" id="reloadPage" type="button" style="display: none">刷新</button>
+      </span>
       <span class="status" id="status">待识别</span>
       <button class="btn" id="layoutSwitch" type="button">⇄ 学习</button>
     </div>
