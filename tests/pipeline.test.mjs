@@ -204,6 +204,82 @@ test("精读文稿生成（单次调用）", async () => {
   assert.equal(doc.meta.quality_report.all_paragraphs_have_source_ids, true, "quality_report 全段有引用");
 });
 
+test("精读文稿尾部补全（模型漏掉末尾字幕时单独补生成）", async () => {
+  const orig = win.kebanLLM.chat;
+  const tailItems = Array.from({ length: 120 }, (_, i) => ({ t: i * 2, text: "测试句子" + i }));
+  win.kebanLLM.chat = async (system, user) => {
+    const ids = idsFrom(user);
+    if (user.includes("遗漏了该批末尾")) {
+      return JSON.stringify({
+        paragraphs: [{ paragraph_id: "p999", title: "尾部段", content: "尾部内容", source_segment_ids: ids }],
+        corrections_applied: [],
+        unresolved_items: [],
+        quality_report: {
+          preserves_original_order: true,
+          preserves_arguments: true,
+          preserves_examples: true,
+          contains_external_content: false,
+        },
+      });
+    }
+    return JSON.stringify({
+      paragraphs: [
+        { paragraph_id: "p001", title: "前半段", content: "内容", source_segment_ids: ids.slice(0, Math.floor(ids.length / 2)) },
+      ],
+      corrections_applied: [],
+      unresolved_items: [],
+      quality_report: {
+        preserves_original_order: true,
+        preserves_arguments: true,
+        preserves_examples: true,
+        contains_external_content: false,
+      },
+    });
+  };
+  try {
+    const doc = await P.generateDocument("测试", tailItems, "测试课程");
+    win.kebanLLM.chat = orig;
+    const lastId = "s" + String(tailItems.length).padStart(4, "0");
+    const covered = new Set(doc.segments.flatMap((s) => s.source_segment_ids));
+    assert.ok(covered.has(lastId), `最后一条字幕 ${lastId} 已被覆盖`);
+    assert.ok(doc.segments.length >= 2, "补全后 ≥ 2 段");
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
+test("片尾小尾巴不触发尾部补全", async () => {
+  const orig = win.kebanLLM.chat;
+  const smallItems = Array.from({ length: 100 }, (_, i) => ({ t: i * 2, text: "测试句子" + i }));
+  win.kebanLLM.chat = async (system, user) => {
+    const ids = idsFrom(user);
+    if (user.includes("遗漏了该批末尾")) {
+      throw new Error("stub: 不应触发补全调用");
+    }
+    return JSON.stringify({
+      paragraphs: [
+        { paragraph_id: "p001", title: "前半段", content: "内容", source_segment_ids: ids.slice(0, ids.length - 5) },
+      ],
+      corrections_applied: [],
+      unresolved_items: [],
+      quality_report: {
+        preserves_original_order: true,
+        preserves_arguments: true,
+        preserves_examples: true,
+        contains_external_content: false,
+      },
+    });
+  };
+  try {
+    const doc = await P.generateDocument("测试", smallItems, "测试课程");
+    win.kebanLLM.chat = orig;
+    assert.equal(doc.segments.length, 1, "尾部 5 条字幕未触发补全");
+    assert.ok(!doc.segments.some((s) => s.title === "尾部段"), "无补全段落");
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
 test("长视频分块（多批次调用 + 拼接）", async () => {
   const doc = await P.generateDocument("测试", bigItems, "测试课程");
   stubOnly(doc.segments.length >= 4, "分块输出 ≥ 4 段"); // 真实模式占位输入下分段数量不定

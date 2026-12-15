@@ -6,6 +6,7 @@
   const MAX_CALL_CHARS = 9000; // 单次 LLM 调用输入上限（字符），超过则分块多次调用
   const OVERLAP_CHARS = 300; // 阶段1分块调用间重叠（字符），保持块间论证连续
   const OVERLAP_PARAGRAPHS = 2; // 阶段2分块重叠段落数
+  const TAIL_COVER_THRESHOLD = 30; // 尾部连续未覆盖 ≥30 条字幕才触发补全（放过片尾/闲谈小尾巴）
   const P = window.kebanPrompts; // 提示词模板（prompts.js）
 
   // ---------- 字幕清洗：仅去行首语气词（纠错由 LLM 按课程上下文推断，程序不做确定性替换） ----------
@@ -123,13 +124,25 @@
     return { ok: true, paragraphs: good };
   }
 
+  // 批次末尾未被任何段落引用的字幕（模型常因输出预算漏掉尾部）；低于阈值的片尾小尾巴不补全
+  function tailUncovered(paragraphs, batch) {
+    const covered = new Set();
+    for (const p of paragraphs) for (const id of p.source_segment_ids) covered.add(id);
+    const tail = [];
+    for (let i = batch.length - 1; i >= 0; i--) {
+      if (covered.has(batch[i].id)) break;
+      tail.unshift(batch[i]);
+    }
+    return tail.length >= TAIL_COVER_THRESHOLD ? tail : [];
+  }
+
   async function generateDocument(videoTitle, items, courseTitle) {
     const cleaned = cleanItems(items);
     if (!cleaned.length) throw new Error("无有效字幕内容");
     const index = buildSegmentIndex(cleaned);
     const totalChars = index.reduce((s, x) => s + x.text.length, 0);
     const batches = totalChars <= MAX_CALL_CHARS ? [index] : groupBatches(chunk(index), MAX_CALL_CHARS, OVERLAP_CHARS);
-    // 每批：LLM 生成 → 引用校验（失败重试一次）→ 收集
+    // 每批：LLM 生成 → 引用校验（失败重试一次）→ 尾部补全 → 收集
     const results = [];
     for (const batch of batches) {
       let json = await callDocLLM(videoTitle, courseTitle, batch);
@@ -142,6 +155,36 @@
           `上一轮有 ${v.badCount} 个段落的 source_segment_ids 为空，请为每段关联真实存在的 segment_id 后重新输出完整 JSON`,
         );
         v = validateParagraphs(json, index, true);
+      }
+      // 尾部覆盖补全：仅以遗漏的字幕单独生成一次，避免模型再次省略；失败不阻断主结果
+      const tail = tailUncovered(v.paragraphs, batch);
+      if (tail.length) {
+        try {
+          const tailJson = await callDocLLM(
+            videoTitle,
+            courseTitle,
+            tail,
+            `上一轮文稿遗漏了该批末尾 ${tail.length} 条字幕（${tail[0].id}–${tail[tail.length - 1].id}），请只根据这些字幕生成对应的精读文稿段落，并输出完整 JSON`,
+          );
+          const tv = validateParagraphs(tailJson, index, true);
+          if (tv.ok && tv.paragraphs.length) {
+            v.paragraphs = [...v.paragraphs, ...tv.paragraphs];
+            json.paragraphs = v.paragraphs;
+            json.corrections_applied = [...(json.corrections_applied || []), ...(tailJson.corrections_applied || [])];
+            json.unresolved_items = [...(json.unresolved_items || []), ...(tailJson.unresolved_items || [])];
+            if (tailJson.quality_report) {
+              const a = json.quality_report || {};
+              json.quality_report = {
+                preserves_original_order: a.preserves_original_order !== false && tailJson.quality_report.preserves_original_order !== false,
+                preserves_arguments: a.preserves_arguments !== false && tailJson.quality_report.preserves_arguments !== false,
+                preserves_examples: a.preserves_examples !== false && tailJson.quality_report.preserves_examples !== false,
+                contains_external_content: !!(a.contains_external_content || tailJson.quality_report.contains_external_content),
+              };
+            }
+          }
+        } catch {
+          // 补全失败保留已有结果
+        }
       }
       results.push({ paragraphs: v.paragraphs, json });
     }
