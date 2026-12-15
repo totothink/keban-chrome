@@ -1,12 +1,35 @@
 # 课伴（keban）Chrome 扩展
 
-B 站高校公开课学习辅助：原始字幕 → **精读文稿**（整理后的授课讲稿）→ **核心纲要**（论证结构知识骨架）。全部本地处理，BYOK（自带 LLM API key，OpenAI 兼容接口，默认 deepseek-v4-flash）。
+B 站高校公开课学习辅助：原始字幕 → **精读文稿**（整理后的授课讲稿）→ **核心纲要**（论证结构知识骨架）。全部本地处理，BYOK（自带 LLM API key，OpenAI 兼容接口，默认 deepseek-flash）。
 
 ## 加载方式
 
-Chrome `chrome://extensions` → 开发者模式 → 加载已解压的扩展程序 → 选择本目录。无构建步骤。
+无构建步骤，直接加载源码目录：
 
-首次使用在扩展设置页（`options.html`）配置 LLM API Key。
+1. 打开 Chrome 地址栏输入 `chrome://extensions` 回车
+2. 打开右上角**开发者模式**开关
+3. 点击**加载已解压的扩展程序**，选择本 `extension/` 目录（含 `manifest.json` 的那层）
+4. 加载后工具栏出现「课伴」图标（若无，从右上角拼图菜单里固定）
+5. 打开任意 B 站视频页面，点击工具栏图标即可打开侧边栏；此时还未配置 API Key，生成按钮会提示去设置页填写
+
+重新加载代码：改动任何文件后回到 `chrome://extensions` 点课伴卡片上的**刷新**按钮，再刷新 B 站页面即可生效。
+
+## 配置 API Key（首次使用必做）
+
+LLM 调用为 BYOK（自带 Key，OpenAI 兼容接口），Key **仅保存在本地**（`chrome.storage.local`），直接请求你配置的 LLM 服务，不经过第三方。
+
+1. 打开设置页：`chrome://extensions` → 「课伴」卡片 → **详细信息** → **扩展程序选项**（或右键工具栏图标 → 选项）
+2. 按需填写：
+
+| 字段 | 说明 |
+| --- | --- |
+| API Key（必填） | OpenAI 兼容接口的密钥。默认对接 DeepSeek（`api.deepseek.com`），到 [platform.deepseek.com](https://platform.deepseek.com) 注册后在「API Keys」页面创建（格式 `sk-...`） |
+| Base URL（可选） | 兼容 OpenAI 的网关地址，不填默认 `https://api.deepseek.com` |
+| 模型（可选） | 模型名，不填默认 `deepseek-flash` |
+
+3. 点**保存**，状态栏出现「已保存」即生效
+
+改错填项随时重进设置页修改；不需要 Key 时可留空，但生成精读文稿/核心纲要时会提示「未配置 API Key」。
 
 ## 目录结构
 
