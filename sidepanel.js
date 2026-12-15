@@ -10,6 +10,7 @@
   let docSegments = null;
   let outlineNodes = null;
   let docExpanded = {};
+  let docActiveIdx = -1; // 播放时间命中的文稿段落索引（-1 表示不在任何段落内）
 
   const el = (id) => document.getElementById(id);
   const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
@@ -28,6 +29,7 @@
   // ---------- 数据刷新 ----------
   async function refresh() {
     const info = await send({ type: "GET_PAGE_INFO" });
+    docActiveIdx = -1; // 换视频后重置段落高亮
     if (info?.ok) {
       lastInfo = info;
       el("video").textContent = `${info.part} · ${info.title}`;
@@ -114,7 +116,7 @@
         .map((d, i) => {
           const open = docExpanded[i] === true;
           return `
-        <div class="doc-line${open ? " expanded" : ""}">
+        <div class="doc-line${open ? " expanded" : ""}${i === docActiveIdx ? " active" : ""}" data-doc-idx="${i}">
           <div class="doc-title">${d.title}${legacyMark(d)} <button class="watch" data-dt="${d.start}" type="button">观看</button> <button class="watch" data-doc-toggle="${i}" type="button">${open ? "收起" : "展开"}</button></div>
           <div class="card-meta">${fmt(d.start)}–${fmt(d.end)}</div>
           <div class="card-body doc-body">${d.body || d.content}</div>
@@ -528,6 +530,34 @@
     render();
   });
   // ---------- 轮询：分集切换检测 + 播放同步 ----------
+  // 按播放时间定位文稿段落；只切换 class 不重渲染，避免打断展开状态
+  function updateDocHighlight(currentTime) {
+    const segs = docSegments || [];
+    let di = -1;
+    for (let i = 0; i < segs.length; i++) {
+      if (currentTime >= segs[i].start && currentTime < segs[i].end) {
+        di = i;
+        break;
+      }
+    }
+    if (di === docActiveIdx) return;
+    docActiveIdx = di;
+    document.querySelectorAll("[data-doc-idx]").forEach((l) => {
+      l.classList.toggle("active", l.dataset.docIdx === String(di));
+    });
+    // 高亮段落若收起则自动展开（仅 DOM 局部更新，不重渲染）
+    if (di >= 0 && docExpanded[di] !== true) {
+      docExpanded = Object.assign({}, docExpanded);
+      docExpanded[di] = true;
+      const line = document.querySelector(`[data-doc-idx="${di}"]`);
+      if (line) {
+        line.classList.add("expanded");
+        const toggle = line.querySelector("[data-doc-toggle]");
+        if (toggle) toggle.textContent = "收起";
+      }
+    }
+  }
+
   setInterval(async () => {
     const info = await send({ type: "GET_PAGE_INFO" });
     if (!info?.ok) return;
@@ -537,7 +567,7 @@
       refresh();
       return;
     }
-    if (!subs.length) return;
+    if (!subs.length && !docSegments) return;
     const st = await send({ type: "GET_PLAYER_STATE" });
     if (!st?.ok) return;
     let idx = -1;
@@ -551,6 +581,7 @@
       if (subsEl) subsEl.innerHTML = subsHtml();
       if (layout === "A" && aTab === "sub") render();
     }
+    updateDocHighlight(st.currentTime);
   }, 800);
 
   // ---------- 初始化 ----------
