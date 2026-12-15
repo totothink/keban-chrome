@@ -132,7 +132,7 @@ win.kebanLLM.chat = REAL
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: "Bearer " + process.env.DEEPSEEK_API_KEY },
         body: JSON.stringify({
-          model: "deepseek-v4-flash",
+          model: "deepseek-flash",
           temperature: 0.3,
           max_tokens: 16384,
           messages: [

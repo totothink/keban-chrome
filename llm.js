@@ -1,7 +1,7 @@
 // 课伴 LLM 调用（OpenAI 兼容接口，BYOK；默认 deepseek）
 (() => {
   const DEFAULT_BASE = "https://api.deepseek.com";
-  const DEFAULT_MODEL = "deepseek-v4-flash";
+  const DEFAULT_MODEL = "deepseek-flash";
 
   async function getConfig() {
     const c = await chrome.storage.local.get(["llmBaseUrl", "llmKey", "llmModel"]);
