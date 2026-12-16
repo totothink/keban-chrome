@@ -9,6 +9,8 @@
   let lastInfo = null;
   let docSegments = null;
   let outlineNodes = null;
+  let docStale = false; // 字幕更新后文稿待重新生成
+  let outlineStale = false;
   let docExpanded = {};
   let docActiveIdx = -1; // 播放时间命中的文稿段落索引（-1 表示不在任何段落内）
   const account = { user: null }; // 登录态（token 存 chrome.storage.local）
@@ -76,10 +78,12 @@
       const d = await send({ type: "GET_DOCUMENT", bvid: info.bvid, cid: info.cid });
       docSegments = d?.ok && d.segments?.length ? d.segments : null;
       fromPublic.document = !!d?.fromPublic;
+      docStale = !!d?.stale;
       const o = await send({ type: "GET_OUTLINE", bvid: info.bvid, cid: info.cid });
       outlineNodes =
         o?.ok && o.nodes && (Array.isArray(o.nodes) ? o.nodes.length : !!o.nodes.argument_structure) ? o.nodes : null;
       fromPublic.outline = !!o?.fromPublic;
+      outlineStale = !!o?.stale;
     } else {
       el("status").textContent = info?.error || "未识别";
       el("status").title = info?.error || "";
@@ -88,6 +92,8 @@
       subs = [];
       docSegments = null;
       outlineNodes = null;
+      docStale = false;
+      outlineStale = false;
     }
     render();
   }
@@ -112,25 +118,31 @@
   };
 
   function subsHtml() {
-    if (!subs.length)
-      return `
-      <div class="empty">该视频无平台字幕</div>
-      <div class="gen-area">
-        <button class="btn" id="uploadSrt" type="button">上传 SRT/VTT</button>
-        <button class="btn" id="dlVideo" type="button">下载音频（转字幕）</button>
-      </div>
-      <div id="dlLinks"></div>`;
-    return `
-      <div class="card-meta">共 ${subs.length} 条${fromPublic.subtitle ? " · 来源：公开版" : ""} <button class="btn" id="exportSrt" type="button">导出 SRT</button></div>
-      ${subs
-        .map(
-          (s, i) =>
-            `<div class="line${i === activeIdx ? " active" : ""}">
+    const hasSubs = subs.length > 0;
+    const header = hasSubs
+      ? `<div class="card-meta">共 ${subs.length} 条${fromPublic.subtitle ? " · 来源：公开版" : ""}</div>`
+      : `<div class="empty">该视频无平台字幕</div>`;
+    const lines = hasSubs
+      ? subs
+          .map(
+            (s, i) =>
+              `<div class="line${i === activeIdx ? " active" : ""}">
         <span class="time">${fmt(s.t)}</span><span class="text">${s.text}</span>
         <button class="watch" data-t="${s.t}" type="button">看点</button>
       </div>`,
-        )
-        .join("")}`;
+          )
+          .join("")
+      : "";
+    return `
+      ${header}
+      <div class="gen-area">
+        ${hasSubs ? '<button class="btn" id="exportSrt" type="button">导出 SRT</button>' : ""}
+        <button class="btn" id="uploadSrt" type="button">${hasSubs ? "上传/替换字幕" : "上传 SRT/VTT"}</button>
+        <button class="btn" id="dlVideo" type="button">下载音频</button>
+      </div>
+      <div class="sub-tip">字幕有缺失？下载音频 → 用转录工具（可人工校对）生成 SRT/VTT → 上传替换。替换会生成新字幕版本，已有文稿/纲要需重新生成。</div>
+      <div id="dlLinks"></div>
+      ${lines}`;
   }
 
   function docSegmentsHtml() {
@@ -141,7 +153,7 @@
         <button class="btn" id="genDoc" type="button">生成精读文稿</button>
       </div>`;
     return `
-      <div class="card-meta">AI 整理 · 点击「观看」定位 · 「展开」看全文${fromPublic.document ? " · 来源：公开版" : ""}
+      <div class="card-meta">AI 整理 · 点击「观看」定位 · 「展开」看全文${fromPublic.document ? " · 来源：公开版" : ""}${docStale ? ' <span class="stale-mark">待更新</span>' : ""}
         <button class="btn" id="regenDoc" type="button">重新生成</button>
         <button class="btn" id="exportDoc" type="button">导出 Markdown</button>
       </div>
@@ -366,7 +378,7 @@
 
   function outlineLegacyHtml(nodes) {
     return `
-      <div class="card-meta">AI 提炼 · 点击「观看」定位${fromPublic.outline ? " · 来源：公开版" : ""} <button class="btn" id="regenOutline" type="button">重新生成</button> <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
+      <div class="card-meta">AI 提炼 · 点击「观看」定位${fromPublic.outline ? " · 来源：公开版" : ""}${outlineStale ? ' <span class="stale-mark">待更新</span>' : ""} <button class="btn" id="regenOutline" type="button">重新生成</button> <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
       ${nodes
         .map(
           (n) => `
@@ -388,7 +400,7 @@
       </div>`;
     if (Array.isArray(outlineNodes)) return outlineLegacyHtml(outlineNodes); // 旧数据兼容
     return `
-      <div class="card-meta">AI 提炼 · 点击「观看」定位${fromPublic.outline ? " · 来源：公开版" : ""} <button class="btn" id="regenOutline" type="button">重新生成</button> <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
+      <div class="card-meta">AI 提炼 · 点击「观看」定位${fromPublic.outline ? " · 来源：公开版" : ""}${outlineStale ? ' <span class="stale-mark">待更新</span>' : ""} <button class="btn" id="regenOutline" type="button">重新生成</button> <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
       ${outlineStructuredHtml(outlineNodes)}`;
   }
 
@@ -607,6 +619,7 @@
       const r = await send({ type: "GENERATE_DOCUMENT" });
       if (r?.ok && r.segments?.length) {
         docSegments = r.segments;
+        docStale = false;
         el("status").textContent = "精读文稿已生成";
       } else {
         el("status").textContent = (r && r.error) || "生成失败";
@@ -624,6 +637,7 @@
       const r = await send({ type: "GENERATE_OUTLINE" });
       if (r?.ok && hasOutline(r.nodes)) {
         outlineNodes = r.nodes;
+        outlineStale = false;
         el("status").textContent = "核心纲要已生成";
       } else {
         el("status").textContent = (r && r.error) || "生成失败";
@@ -633,27 +647,72 @@
       render();
     }
   }
-  async function uploadSrtFlow() {
+  let pendingSrt = null; // 待确认替换的字幕文本
+
+  function closeSrtConfirm() {
+    pendingSrt = null;
+    el("srtConfirm").style.display = "none";
+  }
+
+  async function submitSrtText(text) {
+    try {
+      const r = await send({ type: "UPLOAD_SUBTITLE", content: text });
+      if (r?.ok && r.subtitles?.length) {
+        subs = r.subtitles;
+        activeIdx = -1;
+        docStale = !!docSegments;
+        outlineStale = !!outlineNodes;
+        fromPublic.subtitle = false;
+        el("status").textContent =
+          docStale || outlineStale ? "字幕已替换（新版本），文稿/纲要待重新生成" : "字幕就绪（用户上传）";
+        render();
+      } else {
+        el("status").textContent = (r && r.error) || "上传失败";
+      }
+    } catch (e) {
+      el("status").textContent = "上传失败: " + e.message;
+    }
+  }
+
+  function srtPreviewText(items) {
+    const clip = (t) => {
+      const one = String(t || "").replace(/\s+/g, " ").trim();
+      return one.length > 48 ? one.slice(0, 48) + "…" : one;
+    };
+    const picked = items.length <= 3 ? items : [items[0], items[1], items[items.length - 1]];
+    return picked.map((it) => `${fmt(it.t)}  ${clip(it.text)}`).join("\n");
+  }
+
+  function uploadSrtFlow() {
     const input = document.createElement("input");
     input.type = "file";
     input.accept = ".srt,.vtt";
     input.onchange = async () => {
       const f = input.files && input.files[0];
       if (!f) return;
-      try {
-        const text = await f.text();
-        const r = await send({ type: "UPLOAD_SUBTITLE", content: text });
-        if (r?.ok && r.subtitles?.length) {
-          subs = r.subtitles;
-          activeIdx = -1;
-          el("status").textContent = "字幕就绪（用户上传）";
-          render();
-        } else {
-          el("status").textContent = (r && r.error) || "上传失败";
-        }
-      } catch (e) {
-        el("status").textContent = "上传失败: " + e.message;
+      const text = await f.text();
+      const parsed = await send({ type: "PARSE_SUBTITLE", content: text });
+      const items = parsed?.ok && Array.isArray(parsed.items) ? parsed.items : [];
+      if (!items.length) {
+        el("status").textContent = "字幕解析失败，请检查 SRT/VTT 格式";
+        return;
       }
+      pendingSrt = text;
+      const replacing = subs.length > 0;
+      el("srtConfirmTitle").textContent = replacing ? "替换字幕" : "上传字幕";
+      el("srtConfirmOk").textContent = replacing ? "确认替换" : "确认上传";
+      const lines = [
+        replacing ? `将用「${f.name}」替换当前 ${subs.length} 条字幕：` : `将用「${f.name}」上传字幕：`,
+        `· 新字幕共 ${items.length} 条，开头内容预览：`,
+        srtPreviewText(items),
+      ];
+      if (replacing) {
+        lines.push("· 保存为新字幕版本（旧版本保留在本地）");
+        lines.push("· 已有精读文稿/核心纲要将标记待更新，需重新生成");
+        lines.push("· 登录状态下会自动同步并覆盖云端最新字幕");
+      }
+      el("srtConfirmText").textContent = lines.join("\n");
+      el("srtConfirm").style.display = "flex";
     };
     input.click();
   }
@@ -695,6 +754,12 @@
     if (e.target.closest("#genOutline") || e.target.closest("#regenOutline")) generateOutline();
     if (e.target.closest("#uploadSrt")) uploadSrtFlow();
     if (e.target.closest("#dlVideo")) dlVideoFlow();
+    if (e.target.closest("#srtConfirmCancel")) closeSrtConfirm();
+    if (e.target.closest("#srtConfirmOk")) {
+      const text = pendingSrt;
+      closeSrtConfirm();
+      if (text) submitSrtText(text);
+    }
     if (e.target.closest("#exportDoc")) exportMarkdown();
     if (e.target.closest("#exportOutline")) exportOutlineMarkdown();
     if (e.target.closest("#exportSrt")) exportSrt();

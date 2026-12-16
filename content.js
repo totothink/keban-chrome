@@ -193,7 +193,8 @@
     const data = resp.data || {};
     const audio = (data.dash?.audio || [])[0];
     let url = null;
-    let name = `${info.bvid}_${info.cid}`;
+    const base = (info.part || info.title || `${info.bvid}_${info.cid}`).replace(/[\\/:*?"<>|]/g, "_").trim();
+    let name = base;
     if (audio?.baseUrl) {
       url = audio.baseUrl;
       name += "_audio.m4a";
@@ -210,7 +211,7 @@
     a.download = name;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-    return [`音频已开始下载（${Math.round(blob.size / 1024 / 1024)} MB），可用于转写生成字幕`];
+    return [`音频已开始下载（${name}，${Math.round(blob.size / 1024 / 1024)} MB），可用于转写生成字幕`];
   }
 
   // ---------- 内部生成函数 ----------
@@ -309,7 +310,12 @@
           const doc = window.kebanDB && (await window.kebanDB.getDocument(key));
           if (doc && doc.segments && doc.segments.length) {
             if (window.kebanDB) await window.kebanDB.backfillTitle(key, info.part);
-            return sendResponse({ ok: true, segments: doc.segments, fromPublic: !!doc.fromPublic });
+            return sendResponse({
+              ok: true,
+              segments: doc.segments,
+              fromPublic: !!doc.fromPublic,
+              stale: doc.status === "stale",
+            });
           }
           if (window.kebanCloud) {
             const cloud = await window.kebanCloud.fetchCloudContents(info.bvid, info.cid, ["document"]);
@@ -331,7 +337,12 @@
           const a = window.kebanDB && (await window.kebanDB.getAnalysis(key));
           if (a && a.nodes) {
             if (window.kebanDB) await window.kebanDB.backfillTitle(key, info.part);
-            return sendResponse({ ok: true, nodes: a.nodes, fromPublic: !!a.fromPublic });
+            return sendResponse({
+              ok: true,
+              nodes: a.nodes,
+              fromPublic: !!a.fromPublic,
+              stale: a.status === "stale",
+            });
           }
           if (window.kebanCloud) {
             const cloud = await window.kebanCloud.fetchCloudContents(info.bvid, info.cid, ["outline"]);
@@ -364,6 +375,14 @@
             return sendResponse({ ok: true, results });
           } catch (e) {
             return sendResponse({ ok: false, error: "下载失败: " + e.message });
+          }
+        }
+        case "PARSE_SUBTITLE": {
+          try {
+            const items = window.kebanPipeline.parseSubtitleText(msg.content || "");
+            return sendResponse({ ok: true, items });
+          } catch (e) {
+            return sendResponse({ ok: false, error: "字幕解析失败: " + e.message });
           }
         }
         case "UPLOAD_SUBTITLE": {

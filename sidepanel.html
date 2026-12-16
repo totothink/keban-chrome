@@ -263,6 +263,57 @@
         font-size: 11px;
         color: #9499a0;
       }
+      .confirm-mask {
+        position: fixed;
+        inset: 0;
+        z-index: 50;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        background: rgba(20, 22, 26, 0.42);
+      }
+      .confirm-box {
+        width: 100%;
+        max-width: 320px;
+        padding: 14px 16px;
+        background: #fff;
+        border-radius: 12px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.2);
+      }
+      .confirm-title {
+        font-size: 14px;
+        font-weight: 700;
+        margin-bottom: 6px;
+      }
+      .confirm-text {
+        font-size: 12px;
+        line-height: 1.65;
+        color: #5c6270;
+        white-space: pre-line;
+      }
+      .confirm-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      .sub-tip {
+        margin: 0 0 8px;
+        font-size: 11px;
+        line-height: 1.5;
+        color: #9499a0;
+      }
+      .stale-mark {
+        display: inline-block;
+        margin-left: 4px;
+        padding: 0 5px;
+        border-radius: 4px;
+        background: #fff3e0;
+        color: #e07a1f;
+        font-size: 10px;
+        font-weight: 600;
+      }
       .acc-err {
         min-height: 16px;
         margin-bottom: 4px;
@@ -465,6 +516,16 @@
           <span>自动同步云端</span>
         </label>
         <button class="acc-submit" id="syncAll" type="button" style="margin-top: 12px">同步全部本地内容到云端</button>
+      </div>
+    </div>
+    <div class="confirm-mask" id="srtConfirm" style="display: none">
+      <div class="confirm-box" role="dialog" aria-modal="true">
+        <div class="confirm-title" id="srtConfirmTitle">替换字幕</div>
+        <div class="confirm-text" id="srtConfirmText"></div>
+        <div class="confirm-actions">
+          <button class="btn" id="srtConfirmCancel" type="button">取消</button>
+          <button class="acc-submit" id="srtConfirmOk" type="button" style="width: auto; padding: 4px 14px; font-size: 12px">确认替换</button>
+        </div>
       </div>
     </div>
     <div class="tabbar" id="modeBar">
