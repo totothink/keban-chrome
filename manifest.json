@@ -9,7 +9,9 @@
     "https://*.hdslb.com/*",
     "https://*.bilivideo.com/*",
     "https://*.bilivideo.cn/*",
-    "https://api.deepseek.com/*"
+    "https://api.deepseek.com/*",
+    "http://localhost:8001/*",
+    "https://keban.51rumen.com/*"
   ],
   "options_page": "options.html",
   "background": {
@@ -18,7 +20,7 @@
   "content_scripts": [
     {
       "matches": ["https://*.bilibili.com/*"],
-      "js": ["db.js", "llm.js", "prompts.js", "pipeline.js", "content.js"],
+      "js": ["db.js", "llm.js", "prompts.js", "pipeline.js", "cloud.js", "content.js"],
       "run_at": "document_idle"
     }
   ],

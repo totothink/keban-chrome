@@ -53,13 +53,12 @@
         white-space: nowrap;
       }
       .status {
+        flex: none;
+        padding: 4px 14px;
         font-size: 11px;
         color: #257de0;
-        background: #eaf3fd;
-        padding: 2px 8px;
-        border-radius: 4px;
-        flex: none;
-        max-width: 100px;
+        background: #f2f8fe;
+        border-bottom: 1px solid #e5e6e8;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -163,6 +162,192 @@
         color: #333;
         line-height: 1.75;
       }
+      .account-card {
+        flex: none;
+        padding: 16px;
+        border-bottom: 1px solid #e5e6e8;
+        background: #f8f9fb;
+      }
+      .acc-head {
+        margin-bottom: 12px;
+      }
+      .acc-title {
+        font-size: 14px;
+        font-weight: 700;
+        color: #1a1a1d;
+      }
+      .acc-sub {
+        margin-top: 2px;
+        font-size: 11px;
+        color: #9499a0;
+      }
+      .acc-field {
+        margin-bottom: 10px;
+      }
+      .acc-field label {
+        display: block;
+        margin-bottom: 4px;
+        font-size: 11px;
+        color: #5c6270;
+      }
+      .acc-field input {
+        width: 100%;
+        padding: 8px 10px;
+        border: 1px solid #e5e6e8;
+        border-radius: 8px;
+        background: #fff;
+        font: inherit;
+        font-size: 13px;
+        outline: none;
+        transition: border-color 0.15s;
+      }
+      .acc-field input:focus {
+        border-color: #257de0;
+        box-shadow: 0 0 0 2px rgba(37, 125, 224, 0.12);
+      }
+      .acc-tabs {
+        display: flex;
+        gap: 4px;
+        margin-bottom: 12px;
+        background: #eceef0;
+        border-radius: 8px;
+        padding: 3px;
+      }
+      .acc-tab {
+        flex: 1;
+        padding: 5px 0;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        font: inherit;
+        font-size: 12px;
+        color: #5c6270;
+        cursor: pointer;
+      }
+      .acc-tab.active {
+        background: #fff;
+        color: #1a1a1d;
+        font-weight: 600;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+      }
+      .acc-code-row {
+        display: flex;
+        gap: 6px;
+      }
+      .acc-code-row input {
+        flex: 1;
+        min-width: 0;
+      }
+      .acc-send {
+        flex: none;
+        min-width: 84px;
+        padding: 0 10px;
+        border: 1px solid #e5e6e8;
+        border-radius: 8px;
+        background: #fff;
+        font: inherit;
+        font-size: 12px;
+        color: #257de0;
+        cursor: pointer;
+      }
+      .acc-send:hover:not(:disabled) {
+        border-color: #257de0;
+      }
+      .acc-send:disabled {
+        color: #9499a0;
+        cursor: default;
+      }
+      .acc-tip {
+        margin-top: 10px;
+        text-align: center;
+        font-size: 11px;
+        color: #9499a0;
+      }
+      .acc-err {
+        min-height: 16px;
+        margin-bottom: 4px;
+        font-size: 11px;
+        color: #e5484d;
+      }
+      .acc-submit {
+        width: 100%;
+        padding: 9px 0;
+        border: none;
+        border-radius: 8px;
+        background: #257de0;
+        color: #fff;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background 0.15s;
+      }
+      .acc-submit:hover {
+        background: #1b6ac8;
+      }
+      .acc-submit:disabled {
+        opacity: 0.6;
+        cursor: default;
+      }
+      .acc-user {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 10px;
+        background: #fff;
+        border: 1px solid #e5e6e8;
+        border-radius: 10px;
+      }
+      .acc-avatar {
+        flex: none;
+        width: 36px;
+        height: 36px;
+        border-radius: 50%;
+        background: linear-gradient(135deg, #257de0, #5aa2f2);
+        color: #fff;
+        font-size: 15px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .acc-user-meta {
+        min-width: 0;
+      }
+      .acc-user-email {
+        font-size: 12px;
+        color: #1a1a1d;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .acc-logout {
+        margin-top: 2px;
+        border: none;
+        background: none;
+        padding: 0;
+        font-size: 11px;
+        color: #9499a0;
+        cursor: pointer;
+      }
+      .acc-logout:hover {
+        color: #e5484d;
+      }
+      .acc-toggle {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: 12px;
+        font-size: 12px;
+        color: #5c6270;
+        cursor: pointer;
+        user-select: none;
+      }
+      .acc-toggle input {
+        width: 14px;
+        height: 14px;
+        margin: 0;
+        accent-color: #257de0;
+        cursor: pointer;
+      }
       .doc-line {
         padding: 8px 10px;
         border-radius: 6px;
@@ -231,8 +416,56 @@
         <span class="video" id="video">未识别视频</span>
         <button class="btn" id="reloadPage" type="button" style="display: none">刷新</button>
       </span>
-      <span class="status" id="status">待识别</span>
+      <button class="btn" id="accountBtn" type="button">登录</button>
       <button class="btn" id="layoutSwitch" type="button">⇄ 学习</button>
+    </div>
+    <div class="status" id="status">待识别</div>
+    <div class="account-card" id="accountCard" style="display: none">
+      <div id="accLoginForm">
+        <div class="acc-head">
+          <div class="acc-title">课伴云端</div>
+          <div class="acc-sub">登录后课程数据同步到云端，多端可用</div>
+        </div>
+        <div class="acc-tabs">
+          <button class="acc-tab active" data-acctab="code" type="button">验证码登录</button>
+          <button class="acc-tab" data-acctab="password" type="button">密码登录</button>
+        </div>
+        <div class="acc-field">
+          <label for="accEmail">邮箱</label>
+          <input id="accEmail" type="email" placeholder="you@example.com" />
+        </div>
+        <div class="acc-field" id="accPasswordField" style="display: none">
+          <label for="accPassword">密码</label>
+          <input id="accPassword" type="password" placeholder="••••••••" />
+        </div>
+        <div class="acc-field" id="accCodeField">
+          <label for="accCode">验证码</label>
+          <div class="acc-code-row">
+            <input id="accCode" type="text" inputmode="numeric" maxlength="6" placeholder="6 位验证码" />
+            <button class="acc-send" id="accSendCode" type="button">获取验证码</button>
+          </div>
+        </div>
+        <div class="acc-err" id="accHint"></div>
+        <button class="acc-submit" id="accSubmit" type="button">登录</button>
+        <div class="acc-tip">未注册的邮箱验证码登录将自动创建账号</div>
+      </div>
+      <div id="accPanel" style="display: none">
+        <div class="acc-head">
+          <div class="acc-title">我的账户</div>
+        </div>
+        <div class="acc-user">
+          <div class="acc-avatar">伴</div>
+          <div class="acc-user-meta">
+            <div class="acc-user-email" id="accUserEmail"></div>
+            <button class="acc-logout" id="accLogout" type="button">退出登录</button>
+          </div>
+        </div>
+        <label class="acc-toggle">
+          <input type="checkbox" id="autoSyncToggle" checked />
+          <span>自动同步云端</span>
+        </label>
+        <button class="acc-submit" id="syncAll" type="button" style="margin-top: 12px">同步全部本地内容到云端</button>
+      </div>
     </div>
     <div class="tabbar" id="modeBar">
       <button class="tab active" data-mode="follow" type="button">跟读</button>

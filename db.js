@@ -44,7 +44,11 @@
           cur.continue();
         } else {
           st.put({ ...data, entityKey, isLatest: 1 }).onsuccess = () => {
-            t.oncomplete = () => resolve();
+            t.oncomplete = () => {
+              resolve();
+              // 云端私人拉回的记录不触发自动同步（内容本来就来自云端）
+              if (!data.fromCloud) window.dispatchEvent(new CustomEvent("keban:saved", { detail: entityKey }));
+            };
             t.onerror = () => reject(t.error);
           };
         }
@@ -86,33 +90,83 @@
     });
   }
 
+  // 列出全部视频的最新版本内容，按 videoKey 聚合（全量同步用）
+  async function listLatest() {
+    const db = await open();
+    const out = {};
+    for (const [store, field] of [
+      [STORES.subtitles, "subtitle"],
+      [STORES.video_documents, "document"],
+      [STORES.video_analysis, "outline"],
+    ]) {
+      const t = db.transaction(store, "readonly");
+      const rows = await new Promise((resolve, reject) => {
+        const req = t.objectStore(store).getAll();
+        req.onsuccess = () => resolve(req.result.filter((r) => r.isLatest === 1));
+        req.onerror = () => reject(req.error);
+      });
+      for (const r of rows) {
+        if (!out[r.videoKey]) out[r.videoKey] = {};
+        out[r.videoKey][field] = r;
+      }
+    }
+    return out;
+  }
+
+  // 历史记录补标题：三个 store 里最新版本缺 title 时回填
+  async function backfillTitle(videoKey, title) {
+    if (!title) return;
+    const db = await open();
+    for (const store of Object.values(STORES)) {
+      const rec = await getLatest(store, videoKey);
+      if (!rec || rec.title) continue;
+      const t = db.transaction(store, "readwrite");
+      t.objectStore(store).put({ ...rec, title });
+      await new Promise((resolve, reject) => {
+        t.oncomplete = resolve;
+        t.onerror = () => reject(t.error);
+      });
+    }
+  }
+
   const api = {
-    saveSubtitle: (videoKey, source, items) =>
+    saveSubtitle: (videoKey, source, items, fromPublic = false, title = null, fromCloud = false) =>
       saveNewVersion(STORES.subtitles, videoKey, {
         videoKey,
         version: Date.now(),
         source,
         items,
+        fromPublic,
+        title,
+        fromCloud,
         createdAt: Date.now(),
       }),
     getSubtitle: (videoKey) => getLatest(STORES.subtitles, videoKey),
-    saveDocument: (videoKey, segments, meta) =>
+    saveDocument: (videoKey, segments, meta, fromPublic = false, title = null, fromCloud = false) =>
       saveNewVersion(STORES.video_documents, videoKey, {
         videoKey,
         version: Date.now(),
         segments,
         meta: meta || {},
+        fromPublic,
+        title,
+        fromCloud,
         createdAt: Date.now(),
       }),
     getDocument: (videoKey) => getLatest(STORES.video_documents, videoKey),
-    saveAnalysis: (videoKey, structure) =>
+    saveAnalysis: (videoKey, structure, fromPublic = false, title = null, fromCloud = false) =>
       saveNewVersion(STORES.video_analysis, videoKey, {
         videoKey,
         version: Date.now(),
         nodes: structure,
+        fromPublic,
+        title,
+        fromCloud,
         createdAt: Date.now(),
       }),
     getAnalysis: (videoKey) => getLatest(STORES.video_analysis, videoKey),
+    listLatest,
+    backfillTitle,
     markDocumentStale: (videoKey) => markStale(STORES.video_documents, videoKey),
     markAnalysisStale: (videoKey) => markStale(STORES.video_analysis, videoKey),
   };

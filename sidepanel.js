@@ -11,9 +11,16 @@
   let outlineNodes = null;
   let docExpanded = {};
   let docActiveIdx = -1; // 播放时间命中的文稿段落索引（-1 表示不在任何段落内）
+  const account = { user: null }; // 登录态（token 存 chrome.storage.local）
+  let accMode = "code"; // 验证码登录（默认）| 密码登录
+  let accCountdown = 0;
+  let accTimer = null;
+  let fromPublic = { subtitle: false, document: false, outline: false }; // 数据是否来自公开版拉取
 
   const el = (id) => document.getElementById(id);
   const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+  const cloudApi = (method, path, body, auth = true) =>
+    chrome.runtime.sendMessage({ type: "KEBAN_API", method, path, body, auth });
 
   // 定向发送到当前 tab 的 content script（不走广播，避免多标签页干扰）
   async function send(msg) {
@@ -26,10 +33,26 @@
     }
   }
 
+  // 本地数据存在 B 站页面 origin 的 IndexedDB 里，需经任意一个 B 站标签页的 content script 读取
+  async function sendToBilibiliTab(msg) {
+    const tabs = (await chrome.tabs.query({})).filter((t) => t.id && (t.url || "").includes("bilibili.com"));
+    if (!tabs.length) return { ok: false, error: "请先打开任意 B 站页面后重试" };
+    tabs.sort((a, b) => Number(b.active) - Number(a.active));
+    for (const tab of tabs) {
+      try {
+        return await chrome.tabs.sendMessage(tab.id, { ...msg, _fromBg: true });
+      } catch {
+        /* 该标签页未注入内容脚本，尝试下一个 */
+      }
+    }
+    return { ok: false, error: "内容脚本未注入，请刷新已打开的 B 站页面后重试" };
+  }
+
   // ---------- 数据刷新 ----------
   async function refresh() {
     const info = await send({ type: "GET_PAGE_INFO" });
     docActiveIdx = -1; // 换视频后重置段落高亮
+    fromPublic = { subtitle: false, document: false, outline: false };
     if (info?.ok) {
       lastInfo = info;
       el("reloadPage").style.display = "none";
@@ -39,19 +62,24 @@
       const r = await send({ type: "GET_SUBTITLES", bvid: info.bvid, cid: info.cid });
       if (r?.ok && r.subtitles?.length) {
         subs = r.subtitles;
-        el("status").textContent = "字幕就绪";
+        fromPublic.subtitle = !!r.fromPublic;
+        el("status").textContent = r.fromCloud ? "字幕就绪（云端）" : "字幕就绪";
       } else if (r?.ok) {
         subs = [];
+        fromPublic.subtitle = false;
         el("status").textContent = r.needLogin ? "字幕需登录" : "无字幕";
       } else {
         subs = [];
+        fromPublic.subtitle = false;
         el("status").textContent = r?.error || "获取字幕失败";
       }
       const d = await send({ type: "GET_DOCUMENT", bvid: info.bvid, cid: info.cid });
       docSegments = d?.ok && d.segments?.length ? d.segments : null;
+      fromPublic.document = !!d?.fromPublic;
       const o = await send({ type: "GET_OUTLINE", bvid: info.bvid, cid: info.cid });
       outlineNodes =
         o?.ok && o.nodes && (Array.isArray(o.nodes) ? o.nodes.length : !!o.nodes.argument_structure) ? o.nodes : null;
+      fromPublic.outline = !!o?.fromPublic;
     } else {
       el("status").textContent = info?.error || "未识别";
       el("status").title = info?.error || "";
@@ -93,7 +121,7 @@
       </div>
       <div id="dlLinks"></div>`;
     return `
-      <div class="card-meta">共 ${subs.length} 条 <button class="btn" id="exportSrt" type="button">导出 SRT</button></div>
+      <div class="card-meta">共 ${subs.length} 条${fromPublic.subtitle ? " · 来源：公开版" : ""} <button class="btn" id="exportSrt" type="button">导出 SRT</button></div>
       ${subs
         .map(
           (s, i) =>
@@ -113,7 +141,7 @@
         <button class="btn" id="genDoc" type="button">生成精读文稿</button>
       </div>`;
     return `
-      <div class="card-meta">AI 整理 · 点击「观看」定位 · 「展开」看全文
+      <div class="card-meta">AI 整理 · 点击「观看」定位 · 「展开」看全文${fromPublic.document ? " · 来源：公开版" : ""}
         <button class="btn" id="regenDoc" type="button">重新生成</button>
         <button class="btn" id="exportDoc" type="button">导出 Markdown</button>
       </div>
@@ -338,7 +366,7 @@
 
   function outlineLegacyHtml(nodes) {
     return `
-      <div class="card-meta">AI 提炼 · 点击「观看」定位 <button class="btn" id="regenOutline" type="button">重新生成</button> <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
+      <div class="card-meta">AI 提炼 · 点击「观看」定位${fromPublic.outline ? " · 来源：公开版" : ""} <button class="btn" id="regenOutline" type="button">重新生成</button> <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
       ${nodes
         .map(
           (n) => `
@@ -360,7 +388,7 @@
       </div>`;
     if (Array.isArray(outlineNodes)) return outlineLegacyHtml(outlineNodes); // 旧数据兼容
     return `
-      <div class="card-meta">AI 提炼 · 点击「观看」定位 <button class="btn" id="regenOutline" type="button">重新生成</button> <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
+      <div class="card-meta">AI 提炼 · 点击「观看」定位${fromPublic.outline ? " · 来源：公开版" : ""} <button class="btn" id="regenOutline" type="button">重新生成</button> <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
       ${outlineStructuredHtml(outlineNodes)}`;
   }
 
@@ -414,8 +442,162 @@
     fitExpandButtons();
   }
 
+  // ---------- 云端：登录 + 上传（ADR 0007） ----------
+  async function saveAccount(resp) {
+    if (resp?.data?.token) {
+      await chrome.storage.local.set({ keban_token: resp.data.token, keban_user: resp.data.user });
+      account.user = resp.data.user;
+    }
+  }
+
+  async function initAccount() {
+    const { keban_token, keban_user } = await chrome.storage.local.get(["keban_token", "keban_user"]);
+    account.user = keban_token ? keban_user || { email: "已登录" } : null;
+  }
+
+  function renderAccMode() {
+    el("accPasswordField").style.display = accMode === "password" ? "block" : "none";
+    el("accCodeField").style.display = accMode === "code" ? "block" : "none";
+    el("accSubmit").textContent = "登录";
+    document.querySelectorAll("#accountCard .acc-tab").forEach((t) => {
+      t.classList.toggle("active", t.dataset.acctab === accMode);
+    });
+    el("accHint").textContent = "";
+  }
+
+  function setSendBtn() {
+    const btn = el("accSendCode");
+    btn.disabled = accCountdown > 0;
+    btn.textContent = accCountdown > 0 ? `${accCountdown}s` : "获取验证码";
+  }
+
+  function startAccCountdown(sec) {
+    accCountdown = sec;
+    setSendBtn();
+    clearInterval(accTimer);
+    accTimer = setInterval(() => {
+      accCountdown -= 1;
+      setSendBtn();
+      if (accCountdown <= 0) clearInterval(accTimer);
+    }, 1000);
+  }
+
+  async function sendLoginCode() {
+    const email = el("accEmail").value.trim();
+    if (!email) return (el("accHint").textContent = "请先填写邮箱");
+    el("accHint").textContent = "";
+    const btn = el("accSendCode");
+    btn.disabled = true;
+    try {
+      const r = await cloudApi("POST", "/auth/send_code", { email, purpose: "login" });
+      if (!r?.ok) throw new Error(r?.error || "请求失败");
+      if (r.status !== 200) throw new Error(r.data?.message || r.data?.detail || "发送失败");
+      startAccCountdown(60);
+    } catch (e) {
+      el("accHint").textContent = e.message;
+      setSendBtn();
+    }
+  }
+
+  async function submitAccount() {
+    const email = el("accEmail").value.trim();
+    if (!email) return (el("accHint").textContent = "请填写邮箱");
+    let path, body;
+    if (accMode === "code") {
+      const code = el("accCode").value.trim();
+      if (!code) return (el("accHint").textContent = "请填写验证码");
+      path = "/auth/login_code";
+      body = { email, code };
+    } else {
+      const password = el("accPassword").value;
+      if (!password) return (el("accHint").textContent = "请填写密码");
+      path = "/auth/login";
+      body = { email, password };
+    }
+    el("accHint").textContent = "";
+    const submit = el("accSubmit");
+    submit.disabled = true;
+    const orig = submit.textContent;
+    submit.textContent = "处理中…";
+    try {
+      const r = await cloudApi("POST", path, body);
+      if (!r?.ok) throw new Error(r?.error || "请求失败");
+      if (r.status !== 200) throw new Error(r.data?.message || r.data?.detail || "失败");
+      await saveAccount(r);
+      el("accountCard").style.display = "none";
+      el("accHint").textContent = "";
+      el("accPassword").value = "";
+      el("accCode").value = "";
+      renderAccount();
+    } catch (e) {
+      el("accHint").textContent = e.message;
+    } finally {
+      submit.disabled = false;
+      submit.textContent = orig;
+    }
+  }
+
+  function renderAccount() {
+    const btn = el("accountBtn");
+    btn.textContent = account.user ? "账户" : "登录";
+    el("accLoginForm").style.display = account.user ? "none" : "block";
+    el("accPanel").style.display = account.user ? "block" : "none";
+    el("accUserEmail").textContent = account.user ? account.user.email || "" : "";
+    if (!account.user) {
+      el("accPassword").value = "";
+      renderAccMode();
+    }
+    chrome.storage.local.get("keban_auto_sync").then(({ keban_auto_sync }) => {
+      el("autoSyncToggle").checked = keban_auto_sync !== false;
+    });
+    render();
+  }
+
+  // 全量同步：把本地缓存的所有视频内容一次性上传（批量场景直接覆盖云端版本）
+  async function syncAllToCloud() {
+    if (!account.user) return (el("status").textContent = "请先登录");
+    if (syncing) return;
+    syncing = true;
+    const btn = el("syncAll");
+    btn.disabled = true;
+    try {
+      const r = await sendToBilibiliTab({ type: "GET_LOCAL_CONTENTS" });
+      if (!r?.ok) return (el("status").textContent = r?.error || "读取本地数据失败");
+      const keys = Object.keys(r.videos || {});
+      if (!keys.length) return (el("status").textContent = "本地没有可同步的内容");
+      let ok = 0;
+      let fail = 0;
+      for (const [i, key] of keys.entries()) {
+        const rec = r.videos[key];
+        const contents = {};
+        if (rec.subtitle?.items?.length) contents.subtitle = { items: rec.subtitle.items, source: rec.subtitle.source || "platform_ai" };
+        if (rec.document?.segments?.length) contents.document = { segments: rec.document.segments, meta: rec.document.meta || {} };
+        if (rec.outline?.nodes) contents.outline = { nodes: rec.outline.nodes };
+        if (!Object.keys(contents).length) continue;
+        const [bvid, cid] = key.split(":");
+        const title = rec.subtitle?.title || rec.document?.title || rec.outline?.title || null;
+        const page = lastInfo && lastInfo.bvid === bvid && lastInfo.cid === cid ? lastInfo.page : null;
+        el("status").textContent = `正在同步 ${i + 1}/${keys.length}…`;
+        const res = await cloudApi("POST", `/keban/videos/${bvid}/${cid}`, {
+          version: Date.now(),
+          title,
+          page,
+          contents,
+          confirm: true,
+        });
+        if (res?.ok && res.status === 200) ok++;
+        else fail++;
+      }
+      el("status").textContent = `同步完成：成功 ${ok} 个${fail ? `，失败 ${fail} 个` : ""}`;
+    } finally {
+      syncing = false;
+      btn.disabled = false;
+    }
+  }
+
   // ---------- 动作 ----------
   let busy = false; // 生成期间防重复点击
+  let syncing = false; // 全量同步期间防重复点击
   const hasOutline = (n) => n && (Array.isArray(n) ? n.length : !!n.argument_structure);
   async function generateDoc() {
     if (busy) return;
@@ -489,7 +671,7 @@
   }
 
   // ---------- 事件 ----------
-  // 委托挂 document：头部刷新按钮等元素在 #body 内容容器之外
+  // 委托挂 document：头部登录按钮等元素在 #body 内容容器之外
   document.addEventListener("click", (e) => {
     // 显性观看（不冒泡干扰文本选中）
     const tBtn = e.target.closest("[data-t]");
@@ -516,11 +698,30 @@
     if (e.target.closest("#exportDoc")) exportMarkdown();
     if (e.target.closest("#exportOutline")) exportOutlineMarkdown();
     if (e.target.closest("#exportSrt")) exportSrt();
+    if (e.target.closest("#syncAll")) syncAllToCloud();
     if (e.target.closest("#reloadPage")) {
       el("status").textContent = "正在刷新…";
       chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
         if (tab?.id) chrome.tabs.reload(tab.id);
       });
+    }
+    if (e.target.closest("#accountBtn")) {
+      const card = el("accountCard");
+      card.style.display = card.style.display === "none" ? "block" : "none";
+    }
+    const accTab = e.target.closest("[data-acctab]");
+    if (accTab) {
+      accMode = accTab.dataset.acctab;
+      renderAccMode();
+      return;
+    }
+    if (e.target.closest("#accSendCode")) sendLoginCode();
+    if (e.target.closest("#accSubmit")) submitAccount();
+    if (e.target.closest("#accLogout")) {
+      chrome.storage.local.remove(["keban_token", "keban_user"]);
+      account.user = null;
+      el("accountCard").style.display = "none";
+      renderAccount();
     }
   });
 
@@ -540,6 +741,9 @@
     layout = layout === "C" ? "A" : "C";
     await chrome.storage.local.set({ layout });
     render();
+  });
+  el("autoSyncToggle").addEventListener("change", (e) => {
+    chrome.storage.local.set({ keban_auto_sync: e.target.checked });
   });
   // ---------- 轮询：分集切换检测 + 播放同步 ----------
   // 按播放时间定位文稿段落；只切换 class 不重渲染，避免打断展开状态
@@ -600,6 +804,8 @@
   (async () => {
     const saved = await chrome.storage.local.get(["layout"]);
     if (saved.layout === "A") layout = "A";
+    await initAccount();
+    renderAccount();
     refresh();
   })();
 })();

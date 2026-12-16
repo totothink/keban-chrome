@@ -1,6 +1,6 @@
 # 课伴（keban）Chrome 扩展
 
-B 站高校公开课学习辅助：原始字幕 → **精读文稿**（整理后的授课讲稿）→ **核心纲要**（论证结构知识骨架）。全部本地处理，BYOK（自带 LLM API key，OpenAI 兼容接口，默认 deepseek-flash）。
+B 站高校公开课学习辅助：原始字幕 → **精读文稿**（整理后的授课讲稿）→ **核心纲要**（论证结构知识骨架）。数据默认本地处理（课伴·本地版），BYOK（自带 LLM API key，OpenAI 兼容接口，默认 deepseek-flash）；登录后可同步云端（课伴·云端版），并在本地缺失时按「云端私人 → 云端公开 → B 站字幕」三级链拉取。
 
 ## 加载方式
 
@@ -31,6 +31,12 @@ LLM 调用为 BYOK（自带 Key，OpenAI 兼容接口），Key **仅保存在本
 
 改错填项随时重进设置页修改；不需要 Key 时可留空，但生成精读文稿/核心纲要时会提示「未配置 API Key」。
 
+## 云端登录与同步
+
+- 侧边栏顶部「登录」：默认**验证码登录**（邮箱 + 验证码，未注册邮箱验证码通过后自动创建账号），也可切到密码登录
+- 登录后本地内容自动同步到云端（新内容防抖上传、首次登录全量补传），账户面板也可「同步全部本地内容到云端」；不登录时等同课伴·本地版
+- 云端接口默认 `https://keban.51rumen.com`（经 ai-service `/api/v1`）；本地联调可在 `chrome.storage.local` 设 `kebanApiBase: "http://localhost:8001"`
+
 ## 目录结构
 
 ```
@@ -40,14 +46,15 @@ extension/
   llm.js             LLM 调用（OpenAI 兼容、BYOK）+ JSON 提取五级兜底
   prompts.js         提示词模板（修改提示词只动这里，勿改 pipeline.js）
   pipeline.js        内容管线（清洗 → 精读文稿 → 核心纲要，程序侧控制）
-  content.js         content script（页面识别、字幕获取、消息处理）
+  cloud.js           云端读取（三级链：本地 → 云端私人 → 云端公开）
+  content.js         content script（页面识别、字幕获取、消息处理、自动同步）
   sidepanel.html/js  Side Panel UI（C 场景模式 / A 布局）
   background.js      service worker 消息路由
   options.html/js    设置页（API Key / base URL / model）
   tests/             node:test 测试套件（stub 契约测试 + 真实 LLM 集成）
 ```
 
-加载顺序：`db.js → llm.js → prompts.js → pipeline.js → content.js`（window 全局挂载，勿乱序）。
+加载顺序：`db.js → llm.js → prompts.js → pipeline.js → cloud.js → content.js`（window 全局挂载，勿乱序）。
 
 ## 开发命令
 
