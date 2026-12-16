@@ -133,16 +133,15 @@
           )
           .join("")
       : "";
-    return `
-      ${header}
-      <div class="gen-area">
+    const tools = `
+      <div class="gen-area" style="padding: 10px 0 4px">
         ${hasSubs ? '<button class="btn" id="exportSrt" type="button">导出 SRT</button>' : ""}
         <button class="btn" id="uploadSrt" type="button">${hasSubs ? "上传/替换字幕" : "上传 SRT/VTT"}</button>
         <button class="btn" id="dlVideo" type="button">下载音频</button>
       </div>
       <div class="sub-tip">字幕有缺失？下载音频 → 用转录工具（可人工校对）生成 SRT/VTT → 上传替换。替换会生成新字幕版本，已有文稿/纲要需重新生成。</div>
-      <div id="dlLinks"></div>
-      ${lines}`;
+      <div id="dlLinks"></div>`;
+    return hasSubs ? `${header}${lines}${tools}` : `${header}${tools}`;
   }
 
   function docSegmentsHtml() {
