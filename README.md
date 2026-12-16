@@ -1,6 +1,6 @@
 # 课伴（keban）Chrome 扩展
 
-B 站高校公开课学习辅助：原始字幕 → **精读文稿**（整理后的授课讲稿）→ **核心纲要**（论证结构知识骨架）。数据默认本地处理（课伴·本地版），BYOK（自带 LLM API key，OpenAI 兼容接口，默认 deepseek-flash）；登录后可同步云端（课伴·云端版），并在本地缺失时按「云端私人 → 云端公开 → B 站字幕」三级链拉取。
+B 站高校公开课学习辅助：原始字幕 → **精读文稿**（整理后的授课讲稿）→ **核心纲要**（论证结构知识骨架）。字幕、文稿、纲要默认保存在本地，LLM 调用为 BYOK（自带 LLM API key，OpenAI 兼容接口，默认 deepseek-flash）；可选登录云端同步，本地缺失时按「本地 → 云端私人 → 云端公开 → B 站字幕」获取。
 
 ![课伴侧边栏：B 站课程页右侧展示精读文稿](docs/images/sidepanel-example.jpg)
 
@@ -36,8 +36,21 @@ LLM 调用为 BYOK（自带 Key，OpenAI 兼容接口），Key **仅保存在本
 ## 云端登录与同步
 
 - 侧边栏顶部「登录」：默认**验证码登录**（邮箱 + 验证码，未注册邮箱验证码通过后自动创建账号），也可切到密码登录
-- 登录后本地内容自动同步到云端（新内容防抖上传、首次登录全量补传），账户面板也可「同步全部本地内容到云端」；不登录时等同课伴·本地版
-- 云端接口默认 `https://keban.51rumen.com`（经 ai-service `/api/v1`）；本地联调可在 `chrome.storage.local` 设 `kebanApiBase: "http://localhost:8001"`
+- 登录后本地内容自动同步到云端（新内容防抖上传、首次登录全量补传），账户面板也可「同步全部本地内容到云端」；不登录也可正常使用本地功能
+- 云端接口默认 `https://keban.51rumen.com`；本地联调可在 `chrome.storage.local` 设 `kebanApiBase: "http://localhost:8001"`
+
+### 云端接口
+
+扩展经 background 代理调用（JWT 存 `chrome.storage.local`，需登录接口带 `Authorization: Bearer <token>`）：
+
+| 接口 | 用途 |
+| --- | --- |
+| `POST /api/v1/auth/send_code` | 发送邮箱验证码（`purpose=login`） |
+| `POST /api/v1/auth/login` | 邮箱 + 密码登录 |
+| `POST /api/v1/auth/login_code` | 邮箱 + 验证码登录（未注册邮箱自动创建账号） |
+| `GET /api/v1/keban/videos/{bvid}/{cid}` | 拉取云端私人内容（需登录） |
+| `POST /api/v1/keban/videos/{bvid}/{cid}` | 上传/覆盖云端内容（需登录）；body：`version`、`title`、`page`、`contents`、`confirm` |
+| `GET /api/v1/keban/public/{bvid}/{cid}?types=subtitle,document,outline` | 拉取云端公开版（免登录） |
 
 ## 目录结构
 
