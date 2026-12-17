@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "课伴",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "AI 听课助手：原始字幕、精读文稿、核心纲要三层次辅助 B 站视频课程学习",
   "minimum_chrome_version": "114",
   "icons": {
