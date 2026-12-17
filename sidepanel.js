@@ -593,6 +593,7 @@
         const series_id = sameBvid ? lastInfo.seriesId || null : null;
         const course_title = sameBvid ? lastInfo.courseTitle || null : null;
         const sort_order = sameBvid && lastInfo.cid === cid ? lastInfo.sortOrder ?? null : null;
+        const cover_url = sameBvid ? lastInfo.cover || null : null;
         el("status").textContent = `正在同步 ${i + 1}/${keys.length}…`;
         const res = await cloudApi("POST", `/keban/videos/${bvid}/${cid}`, {
           version: Date.now(),
@@ -601,6 +602,7 @@
           series_id,
           course_title,
           sort_order,
+          cover_url,
           contents,
           confirm: true,
         });

@@ -49,6 +49,9 @@
       seriesId = `multi:${bvid}`;
       courseTitle = viewCache.title || title;
     }
+    // 封面：合集封面优先，其次视频封面（B 站返回 http，统一转 https）
+    const rawCover = season?.cover || viewCache.pic || null;
+    const cover = rawCover ? String(rawCover).replace(/^http:\/\//, "https://") : null;
     return {
       ok: true,
       bvid,
@@ -60,6 +63,7 @@
       seriesId,
       courseTitle,
       sortOrder,
+      cover,
     };
   }
 
@@ -475,6 +479,7 @@
       series_id: meta?.seriesId || null,
       course_title: meta?.courseTitle || null,
       sort_order: meta?.sortOrder ?? null,
+      cover_url: meta?.cover || null,
       contents,
       confirm: true,
     });
@@ -503,11 +508,13 @@
             bvid: pageInfo.bvid,
             series_id: pageInfo.seriesId,
             course_title: pageInfo.courseTitle,
+            cover_url: pageInfo.cover || null,
             pages: (pageInfo.pages || []).map((x) => ({
               cid: String(x.cid),
               page: x.page,
               title: x.part,
               order: String(x.cid) === String(pageInfo.cid) ? pageInfo.sortOrder : null,
+              cover_url: pageInfo.cover || null,
             })),
           });
         } catch {
@@ -526,6 +533,7 @@
             seriesId: pageInfo.seriesId || null,
             courseTitle: pageInfo.courseTitle || null,
             sortOrder: pageInfo.cid === cid ? pageInfo.sortOrder : null,
+            cover: pageInfo.cover || null,
           };
         }
         const ok = await syncOneVideo(key, page, meta);
