@@ -31,10 +31,20 @@
         border-bottom: 1px solid #e5e6e8;
       }
       .logo {
+        display: flex;
+        align-items: center;
+        gap: 6px;
         font-weight: 700;
         font-size: 14px;
         flex: none;
         white-space: nowrap;
+      }
+      .logo-mark {
+        width: 18px;
+        height: 18px;
+        border-radius: 5px;
+        display: block;
+        flex: none;
       }
       .video-wrap {
         flex: 1;
@@ -462,7 +472,7 @@
   </head>
   <body>
     <div class="head">
-      <span class="logo">课伴</span>
+      <span class="logo"><img class="logo-mark" src="icons/icon16.png" alt="" />课伴</span>
       <span class="video-wrap">
         <span class="video" id="video">未识别视频</span>
         <button class="btn" id="reloadPage" type="button" style="display: none">刷新</button>
