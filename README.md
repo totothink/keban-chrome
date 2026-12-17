@@ -4,17 +4,22 @@ B 站高校公开课学习辅助：原始字幕 → **精读文稿**（整理后
 
 ![课伴侧边栏：B 站课程页右侧展示精读文稿](docs/images/sidepanel-example.jpg)
 
-## 加载方式
+## 下载安装（推荐）
 
-无构建步骤，直接加载源码目录：
+1. 打开课伴 Web 的下载页 [https://keban.51rumen.com/download](https://keban.51rumen.com/download)（或 GitHub Releases 下载 `keban-extension-<version>.zip`）
+2. 解压到一个固定目录，得到 `keban-extension/` 文件夹（内含 `manifest.json`）
+3. Chrome 打开 `chrome://extensions`（Edge 打开 `edge://extensions`），开启右上角**开发者模式**
+4. 点击**加载已解压的扩展程序**，选择 `keban-extension/` 文件夹
+5. 工具栏固定「课伴」图标，打开任意 B 站视频页面，点击图标即可打开侧边栏；配置 API Key 或登录云端后使用
 
-1. 打开 Chrome 地址栏输入 `chrome://extensions` 回车
-2. 打开右上角**开发者模式**开关
-3. 点击**加载已解压的扩展程序**，选择本 `extension/` 目录（含 `manifest.json` 的那层）
-4. 加载后工具栏出现「课伴」图标（若无，从右上角拼图菜单里固定）
-5. 打开任意 B 站视频页面，点击工具栏图标即可打开侧边栏；此时还未配置 API Key，生成按钮会提示去设置页填写
+更新：下载新版 zip 覆盖原文件夹内容 → 回到扩展页点课伴卡片上的**刷新**按钮 → 刷新 B 站页面。登录状态与本地数据保留。
 
-重新加载代码：改动任何文件后回到 `chrome://extensions` 点课伴卡片上的**刷新**按钮，再刷新 B 站页面即可生效。
+> 开发者模式扩展在 Chrome 启动时可能提示"请停用以开发者模式运行的扩展程序"，属正常现象；本插件为本地安装版，不会自动更新，请从上述官方地址下载。
+
+## 从源码加载（开发）
+
+1. `chrome://extensions` → 开启**开发者模式** → **加载已解压的扩展程序** → 选择本 `extension/` 目录
+2. 改动代码后回扩展页点**刷新**，再刷新 B 站页面
 
 ## 配置 API Key（首次使用必做）
 
@@ -80,6 +85,7 @@ npm test           # stub 模式契约测试（不调 LLM）
 npm run test:real  # 真实 LLM 集成测试（需 DEEPSEEK_API_KEY 环境变量）
 npm run lint       # ESLint 检查
 npm run format     # Prettier 格式化
+npm run pack       # 打包发布 zip 到 dist/（含 SHA256）
 ```
 
 ## 管线设计要点

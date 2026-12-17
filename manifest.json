@@ -1,9 +1,20 @@
 {
   "manifest_version": 3,
   "name": "课伴",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "AI 听课助手：原始字幕、精读文稿、核心纲要三层次辅助 B 站视频课程学习",
-  "permissions": ["storage", "sidePanel", "tabs", "scripting"],
+  "minimum_chrome_version": "114",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "storage",
+    "sidePanel",
+    "tabs"
+  ],
   "host_permissions": [
     "https://*.bilibili.com/*",
     "https://*.hdslb.com/*",
@@ -13,23 +24,37 @@
     "http://localhost:8001/*",
     "https://keban.51rumen.com/*"
   ],
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3TfJdLX/fhO5jv2cc/dkTfL0AZvTzNAjqtQ4o0v4oIYnsuY3Jk12HyMS5/cdmVZNoh4xiBmOqu8i6817+Ah/o+NfFnqoPOSw6bK9jRhhsq+PttOmt52kl5GYQgwGe/LFzfhdaqY9g6Zv+5am/PLAIkPrYe0h50EQcRy+PSVYslwQnVqiRS3ZFLbUKJGSFX/h2dsWHZhcITr+sclY9c7wHhXBY7OJreXh2vqdeRe0g4dATafOOba6In/GPOTRUcDcdWcnqdDtGqf7mCNodsZSbRvcC3VDXk9m+k6mTabIXJHaU/BzLfg6Di9HUZJczPG6Xbv9lymkhITnQrTzhp767QIDAQAB",
   "options_page": "options.html",
   "background": {
     "service_worker": "background.js"
   },
   "content_scripts": [
     {
-      "matches": ["https://*.bilibili.com/*"],
-      "js": ["db.js", "llm.js", "prompts.js", "pipeline.js", "cloud.js", "content.js"],
+      "matches": [
+        "https://*.bilibili.com/*"
+      ],
+      "js": [
+        "db.js",
+        "llm.js",
+        "prompts.js",
+        "pipeline.js",
+        "cloud.js",
+        "content.js"
+      ],
       "run_at": "document_idle"
     }
   ],
   "action": {
     "default_title": "课伴",
-    "default_icon": {}
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   },
   "side_panel": {
     "default_path": "sidepanel.html"
-  },
-  "icons": {}
+  }
 }

@@ -23,6 +23,15 @@ export default [
     },
   },
   {
+    // 打包脚本（ESM + Node）
+    files: ["scripts/**/*.mjs"],
+    languageOptions: {
+      ecmaVersion: 2022,
+      sourceType: "module",
+      globals: globals.node,
+    },
+  },
+  {
     // 配置文件本身（ESM）
     files: ["eslint.config.js"],
     languageOptions: {
