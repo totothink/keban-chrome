@@ -587,12 +587,20 @@
         if (!Object.keys(contents).length) continue;
         const [bvid, cid] = key.split(":");
         const title = rec.subtitle?.title || rec.document?.title || rec.outline?.title || null;
-        const page = lastInfo && lastInfo.bvid === bvid && lastInfo.cid === cid ? lastInfo.page : null;
+        const sameBvid = lastInfo && lastInfo.bvid === bvid;
+        const pg = sameBvid ? (lastInfo.pages || []).find((x) => String(x.cid) === String(cid)) : null;
+        const page = sameBvid ? pg?.page || (lastInfo.cid === cid ? lastInfo.page : null) : null;
+        const series_id = sameBvid ? lastInfo.seriesId || null : null;
+        const course_title = sameBvid ? lastInfo.courseTitle || null : null;
+        const sort_order = sameBvid && lastInfo.cid === cid ? lastInfo.sortOrder ?? null : null;
         el("status").textContent = `正在同步 ${i + 1}/${keys.length}…`;
         const res = await cloudApi("POST", `/keban/videos/${bvid}/${cid}`, {
           version: Date.now(),
           title,
           page,
+          series_id,
+          course_title,
+          sort_order,
           contents,
           confirm: true,
         });

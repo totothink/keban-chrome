@@ -49,7 +49,8 @@ LLM 调用为 BYOK（自带 Key，OpenAI 兼容接口），Key **仅保存在本
 | `POST /api/v1/auth/login` | 邮箱 + 密码登录 |
 | `POST /api/v1/auth/login_code` | 邮箱 + 验证码登录（未注册邮箱自动创建账号） |
 | `GET /api/v1/keban/videos/{bvid}/{cid}` | 拉取云端私人内容（需登录） |
-| `POST /api/v1/keban/videos/{bvid}/{cid}` | 上传/覆盖云端内容（需登录）；body：`version`、`title`、`page`、`contents`、`confirm` |
+| `POST /api/v1/keban/videos/{bvid}/{cid}` | 上传/覆盖云端内容（需登录）；body：`version`、`title`、`page`、`series_id`、`course_title`、`sort_order`、`contents`、`confirm` |
+| `POST /api/v1/keban/series/sync` | 上报分P/合集元数据，云端未归课视频自动归入课程（需登录） |
 | `GET /api/v1/keban/public/{bvid}/{cid}?types=subtitle,document,outline` | 拉取云端公开版（免登录） |
 
 ## 目录结构

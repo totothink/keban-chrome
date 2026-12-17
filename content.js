@@ -28,17 +28,38 @@
       cid = page?.cid;
     }
     // 分集标题：用当前 cid 匹配分集列表（h1 是课程总标题，不能直接用）
-    const page = viewCache.pages?.find((x) => x.cid === cid);
+    const pages = viewCache.pages || [];
+    const page = pages.find((x) => x.cid === cid);
     const part = page?.part || null;
     const title = document.querySelector("h1")?.textContent?.trim() || document.title.split("_")[0] || bvid;
+    // 自动归课元数据：合集（season:{id}）优先，其次多分P（multi:{bvid}）
+    const season = viewCache.ugc_season;
+    let seriesId = null;
+    let courseTitle = null;
+    let sortOrder = null;
+    if (season && season.id) {
+      seriesId = `season:${season.id}`;
+      courseTitle = season.title || viewCache.title || title;
+      const episodes = (season.sections || []).flatMap((sec) => sec.episodes || []);
+      const idx = episodes.findIndex(
+        (e) => (e.bvid && e.bvid === bvid) || (e.cid && String(e.cid) === String(cid)),
+      );
+      if (idx >= 0) sortOrder = idx;
+    } else if (pages.length > 1) {
+      seriesId = `multi:${bvid}`;
+      courseTitle = viewCache.title || title;
+    }
     return {
       ok: true,
       bvid,
       cid,
       title,
       part: part || title,
-      page: page ? viewCache.pages.indexOf(page) + 1 : p,
-      pages: viewCache.pages?.map((x) => ({ cid: x.cid, part: x.part })) || [],
+      page: page ? pages.indexOf(page) + 1 : p,
+      pages: pages.map((x, i) => ({ cid: x.cid, part: x.part, page: i + 1 })),
+      seriesId,
+      courseTitle,
+      sortOrder,
     };
   }
 
@@ -433,7 +454,7 @@
   }
 
   // 上传单个视频的本地最新内容；返回是否成功（失败保留在队列中，下次触发重试）
-  async function syncOneVideo(key, page = null) {
+  async function syncOneVideo(key, page = null, meta = null) {
     if (!window.kebanDB || !window.kebanCloud) return false;
     const [bvid, cid] = key.split(":");
     const [sub, doc, ana] = await Promise.all([
@@ -451,6 +472,9 @@
       version: Date.now(),
       title,
       page,
+      series_id: meta?.seriesId || null,
+      course_title: meta?.courseTitle || null,
+      sort_order: meta?.sortOrder ?? null,
       contents,
       confirm: true,
     });
@@ -462,10 +486,9 @@
     const cfg = await chrome.storage.local.get([AUTO_SYNC_KEY, DIRTY_KEY, "keban_token"]);
     if (cfg[AUTO_SYNC_KEY] === false || !cfg.keban_token) return;
     const dirty = cfg[DIRTY_KEY] || [];
-    if (!dirty.length) return;
     autoSyncRunning = true;
     try {
-      // 当前页分集可带上分 P 序号；队列里其他视频（历史数据）page 传 null
+      // 当前页可提供分 P / 合集元数据；历史队列里的其他 bvid 没有元数据，仍可同步但不自动归课
       let pageInfo = null;
       try {
         const info = await getPageInfo();
@@ -473,10 +496,39 @@
       } catch {
         /* 非视频页忽略 */
       }
+      // 上报当前 bvid 的分P/合集元数据：云端已有但未归课的视频随之补归并补全 page/标题
+      if (pageInfo?.seriesId && pageInfo.courseTitle) {
+        try {
+          await window.kebanCloud.cloudApi("POST", "/keban/series/sync", {
+            bvid: pageInfo.bvid,
+            series_id: pageInfo.seriesId,
+            course_title: pageInfo.courseTitle,
+            pages: (pageInfo.pages || []).map((x) => ({
+              cid: String(x.cid),
+              page: x.page,
+              title: x.part,
+              order: String(x.cid) === String(pageInfo.cid) ? pageInfo.sortOrder : null,
+            })),
+          });
+        } catch {
+          /* 归课元数据上报失败不阻塞内容同步 */
+        }
+      }
+      if (!dirty.length) return;
       for (const key of dirty) {
         const [bvid, cid] = key.split(":");
-        const page = pageInfo && pageInfo.bvid === bvid && pageInfo.cid === cid ? pageInfo.page : null;
-        const ok = await syncOneVideo(key, page);
+        let page = null;
+        let meta = null;
+        if (pageInfo && pageInfo.bvid === bvid) {
+          const pg = (pageInfo.pages || []).find((x) => String(x.cid) === String(cid));
+          page = pg?.page || (pageInfo.cid === cid ? pageInfo.page : null);
+          meta = {
+            seriesId: pageInfo.seriesId || null,
+            courseTitle: pageInfo.courseTitle || null,
+            sortOrder: pageInfo.cid === cid ? pageInfo.sortOrder : null,
+          };
+        }
+        const ok = await syncOneVideo(key, page, meta);
         if (!ok) break; // 失败保留队列，下次触发重试
         await removeDirty(key);
       }
