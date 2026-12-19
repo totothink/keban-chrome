@@ -308,6 +308,227 @@
         font-size: 10px;
         font-weight: 600;
       }
+      .corr-panel {
+        margin: 6px 0 10px;
+        padding: 8px 10px;
+        border: 1px solid #f0d9b5;
+        border-radius: 8px;
+        background: #fffaf2;
+      }
+      .corr-head {
+        font-size: 12px;
+        font-weight: 600;
+        color: #b25e09;
+        margin-bottom: 6px;
+      }
+      .corr-item {
+        padding: 6px 0;
+        border-top: 1px dashed #f1dfc4;
+      }
+      .corr-item:first-of-type {
+        border-top: none;
+        padding-top: 0;
+      }
+      .corr-line {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        font-size: 11px;
+        color: #8a8f99;
+        margin-bottom: 2px;
+      }
+      .corr-tag {
+        padding: 0 5px;
+        border-radius: 4px;
+        font-size: 10px;
+        font-weight: 600;
+      }
+      .corr-tag.pending {
+        background: #fff0d6;
+        color: #b25e09;
+      }
+      .corr-tag.ok {
+        background: #e6f4ea;
+        color: #2e7d32;
+      }
+      .corr-tag.unresolved {
+        background: #fdecea;
+        color: #c53929;
+      }
+      .corr-time {
+        font-variant-numeric: tabular-nums;
+      }
+      .corr-source {
+        margin-left: auto;
+      }
+      .corr-text {
+        font-size: 12px;
+        color: #333;
+        line-height: 1.6;
+        word-break: break-word;
+      }
+      .corr-before {
+        color: #c53929;
+        text-decoration: line-through;
+      }
+      .corr-after {
+        color: #2e7d32;
+        font-weight: 500;
+      }
+      .corr-reason {
+        font-size: 11px;
+        color: #9499a0;
+        margin-top: 2px;
+      }
+      .corr-actions {
+        display: flex;
+        gap: 6px;
+        margin-top: 4px;
+      }
+      .quality-card {
+        margin: 6px 0 10px;
+        padding: 8px 10px;
+        border: 1px solid #f0d9b5;
+        border-radius: 8px;
+        background: #fffaf2;
+      }
+      .quality-card.danger {
+        border-color: #f0c2bd;
+        background: #fff5f4;
+      }
+      .quality-title {
+        font-size: 12px;
+        font-weight: 600;
+        color: #b25e09;
+        margin-bottom: 6px;
+      }
+      .quality-card.danger .quality-title {
+        color: #c53929;
+      }
+      .quality-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        padding: 4px 0;
+        font-size: 11px;
+      }
+      .quality-gap {
+        color: #8a8f99;
+      }
+      .quality-note {
+        margin-top: 4px;
+        font-size: 11px;
+        color: #9499a0;
+      }
+      .quality-actions {
+        display: flex;
+        gap: 6px;
+        margin-top: 6px;
+      }
+      .glossary-panel {
+        margin: 6px 0 10px;
+        padding: 8px 10px;
+        border: 1px solid #d9e5f5;
+        border-radius: 8px;
+        background: #f7fbff;
+      }
+      .glossary-head {
+        font-size: 12px;
+        font-weight: 600;
+        color: #257de0;
+        margin-bottom: 6px;
+      }
+      .glossary-item {
+        padding: 5px 0;
+        border-top: 1px dashed #e1ecf9;
+      }
+      .glossary-item:first-of-type {
+        border-top: none;
+        padding-top: 0;
+      }
+      .glossary-term {
+        font-size: 12px;
+        font-weight: 600;
+        color: #333;
+      }
+      .edit-input,
+      .outline-input {
+        width: 100%;
+        margin-top: 8px;
+        padding: 7px 9px;
+        border: 1px solid #e5e6e8;
+        border-radius: 8px;
+        font: inherit;
+        font-size: 12px;
+        line-height: 1.6;
+        resize: vertical;
+        outline: none;
+      }
+      .edit-input:focus,
+      .outline-input:focus {
+        border-color: #257de0;
+      }
+      .edit-candidates {
+        margin-top: 8px;
+        max-height: 220px;
+        overflow-y: auto;
+      }
+      .cand-item {
+        display: block;
+        width: 100%;
+        text-align: left;
+        padding: 6px 8px;
+        margin-bottom: 4px;
+        border: 1px solid #e5e6e8;
+        border-radius: 6px;
+        background: #fff;
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .cand-item:hover {
+        border-color: #257de0;
+        background: #f2f8fe;
+      }
+      .cand-time {
+        color: #9499a0;
+        margin-right: 6px;
+        font-variant-numeric: tabular-nums;
+      }
+      .outline-edit-section {
+        margin: 8px 0;
+        padding: 8px 10px;
+        border: 1px solid #e5e6e8;
+        border-radius: 8px;
+      }
+      .outline-edit-title {
+        font-size: 12px;
+        font-weight: 600;
+        margin-bottom: 4px;
+        color: #257de0;
+      }
+      .outline-edit-item {
+        padding: 6px 0;
+        border-top: 1px dashed #eef0f2;
+      }
+      .outline-edit-item:first-of-type {
+        border-top: none;
+      }
+      .outline-edit-row {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        margin-top: 4px;
+      }
+      .outline-select {
+        padding: 4px 6px;
+        border: 1px solid #e5e6e8;
+        border-radius: 6px;
+        font: inherit;
+        font-size: 12px;
+        background: #fff;
+      }
       .acc-err {
         min-height: 16px;
         margin-bottom: 4px;
@@ -521,6 +742,20 @@
         </div>
       </div>
     </div>
+    <div class="confirm-mask" id="editMask" style="display: none">
+      <div class="confirm-box" role="dialog" aria-modal="true" style="max-width: 420px">
+        <div class="confirm-title" id="editTitle"></div>
+        <div class="confirm-text" id="editMeta"></div>
+        <div class="edit-candidates" id="editCandidates"></div>
+        <textarea class="edit-input" id="editInput" rows="3"></textarea>
+        <input class="edit-input" id="editInput2" style="display: none" placeholder="解释（可选）" />
+        <div class="confirm-actions">
+          <button class="btn" id="editCancel" type="button">取消</button>
+          <button class="acc-submit" id="editSave" type="button" style="width: auto; padding: 4px 14px; font-size: 12px">保存</button>
+        </div>
+      </div>
+    </div>
+    <button id="docSelEdit" class="btn" type="button" style="position: fixed; display: none; z-index: 70; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18)">修改原文</button>
     <div class="tabbar" id="modeBar">
       <button class="tab active" data-mode="follow" type="button">跟读</button>
       <button class="tab" data-mode="overview" type="button">纲要</button>

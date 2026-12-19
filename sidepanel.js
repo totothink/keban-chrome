@@ -11,6 +11,18 @@
   let outlineNodes = null;
   let docStale = false; // 字幕更新后文稿待重新生成
   let outlineStale = false;
+  let corrections = [];
+  let unresolved = [];
+  let qualityStatus = "ready";
+  let suspects = [];
+  let docUnconfirmed = false;
+  let outlineManuallyEdited = false;
+  let glossaryEntries = [];
+  let outlineEditing = false;
+  let outlineDraft = null;
+  let editState = null;
+  let docSel = null;
+  let confirmAction = null;
   let docExpanded = {};
   let docActiveIdx = -1; // 播放时间命中的文稿段落索引（-1 表示不在任何段落内）
   const account = { user: null }; // 登录态（token 存 chrome.storage.local）
@@ -23,6 +35,61 @@
   const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
   const cloudApi = (method, path, body, auth = true) =>
     chrome.runtime.sendMessage({ type: "KEBAN_API", method, path, body, auth });
+
+  // ---------- 埋点：阅读时长 / 命中 / 时间戳点击 / 生成（免登录匿名上报，登录关联账号） ----------
+  const EVENT_FLUSH_MS = 15000;
+  const READING_CHUNK_SEC = 30;
+  let eventQueue = [];
+  let anonIdPromise = null;
+  let readChunk = null; // { key, bvid, cid, seconds, fromPublic }
+  let pageReady = false;
+  let subsFromCloud = false;
+
+  function getAnonId() {
+    if (!anonIdPromise) {
+      anonIdPromise = (async () => {
+        const { keban_anon_id } = await chrome.storage.local.get("keban_anon_id");
+        if (keban_anon_id) return keban_anon_id;
+        const id = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        await chrome.storage.local.set({ keban_anon_id: id });
+        return id;
+      })();
+    }
+    return anonIdPromise;
+  }
+
+  function track(eventType, { bvid = null, cid = null, payload = {} } = {}) {
+    const info = lastInfo || {};
+    eventQueue.push({
+      event_type: eventType,
+      bvid: bvid ?? info.bvid ?? null,
+      cid: cid ?? info.cid ?? null,
+      payload,
+    });
+    if (eventQueue.length >= 30) flushEvents();
+  }
+
+  async function flushEvents() {
+    if (!eventQueue.length) return;
+    const events = eventQueue.splice(0, 50);
+    try {
+      const anonymous_id = await getAnonId();
+      await cloudApi("POST", "/keban/events", { anonymous_id, events }, true);
+    } catch {
+      /* 埋点失败不阻塞主流程 */
+    }
+  }
+
+  function flushReadingChunk() {
+    if (readChunk && readChunk.seconds > 0) {
+      track("reading_time", {
+        bvid: readChunk.bvid,
+        cid: readChunk.cid,
+        payload: { seconds: readChunk.seconds, from_public: readChunk.fromPublic },
+      });
+    }
+    readChunk = null;
+  }
 
   // 定向发送到当前 tab 的 content script（不走广播，避免多标签页干扰）
   async function send(msg) {
@@ -52,9 +119,12 @@
 
   // ---------- 数据刷新 ----------
   async function refresh() {
+    flushReadingChunk();
     const info = await send({ type: "GET_PAGE_INFO" });
     docActiveIdx = -1; // 换视频后重置段落高亮
     fromPublic = { subtitle: false, document: false, outline: false };
+    subsFromCloud = false;
+    pageReady = false;
     if (info?.ok) {
       lastInfo = info;
       el("reloadPage").style.display = "none";
@@ -65,25 +135,58 @@
       if (r?.ok && r.subtitles?.length) {
         subs = r.subtitles;
         fromPublic.subtitle = !!r.fromPublic;
+        subsFromCloud = !!r.fromCloud;
+        qualityStatus = r.qualityStatus || "ready";
+        suspects = Array.isArray(r.suspects) ? r.suspects : [];
         el("status").textContent = r.fromCloud ? "字幕就绪（云端）" : "字幕就绪";
       } else if (r?.ok) {
         subs = [];
         fromPublic.subtitle = false;
+        qualityStatus = "ready";
+        suspects = [];
         el("status").textContent = r.needLogin ? "字幕需登录" : "无字幕";
       } else {
         subs = [];
         fromPublic.subtitle = false;
+        qualityStatus = "ready";
+        suspects = [];
         el("status").textContent = r?.error || "获取字幕失败";
       }
       const d = await send({ type: "GET_DOCUMENT", bvid: info.bvid, cid: info.cid });
       docSegments = d?.ok && d.segments?.length ? d.segments : null;
       fromPublic.document = !!d?.fromPublic;
       docStale = !!d?.stale;
+      docUnconfirmed = !!d?.basedOnUnconfirmed;
+      corrections = d?.ok && Array.isArray(d.corrections) ? d.corrections : [];
+      unresolved = d?.ok && Array.isArray(d.unresolved) ? d.unresolved.filter((u) => u.status !== "dismissed") : [];
       const o = await send({ type: "GET_OUTLINE", bvid: info.bvid, cid: info.cid });
-      outlineNodes =
-        o?.ok && o.nodes && (Array.isArray(o.nodes) ? o.nodes.length : !!o.nodes.argument_structure) ? o.nodes : null;
+      outlineNodes = o?.ok && o.nodes && !Array.isArray(o.nodes) && o.nodes.argument_structure ? o.nodes : null;
       fromPublic.outline = !!o?.fromPublic;
       outlineStale = !!o?.stale;
+      outlineManuallyEdited = !!o?.manuallyEdited;
+      outlineEditing = false;
+      outlineDraft = null;
+      try {
+        const g = await send({ type: "GET_GLOSSARY" });
+        glossaryEntries = g?.ok && Array.isArray(g.entries) ? g.entries : [];
+      } catch {
+        glossaryEntries = [];
+      }
+      pageReady = true;
+      const types = [];
+      if (subs.length) types.push("subtitle");
+      if (docSegments) types.push("document");
+      if (outlineNodes) types.push("outline");
+      const hit = !!(docSegments || outlineNodes || (subs.length && (fromPublic.subtitle || subsFromCloud)));
+      track(hit ? "page_hit" : "page_miss", {
+        bvid: info.bvid,
+        cid: info.cid,
+        payload: {
+          from_public: !!(fromPublic.subtitle || fromPublic.document || fromPublic.outline),
+          types,
+        },
+      });
+      flushEvents();
     } else {
       el("status").textContent = info?.error || "未识别";
       el("status").title = info?.error || "";
@@ -94,20 +197,26 @@
       outlineNodes = null;
       docStale = false;
       outlineStale = false;
+      docUnconfirmed = false;
+      outlineManuallyEdited = false;
+      outlineEditing = false;
+      outlineDraft = null;
+      corrections = [];
+      unresolved = [];
+      qualityStatus = "ready";
+      suspects = [];
+      glossaryEntries = [];
     }
     render();
   }
 
   // ---------- 共用片段 ----------
-  // 来源标记：explicit/老师明确表达 不显示；inferred/AI提炼/AI推断 显示（兼容旧数据）
-  const SRC_MARKS = { inferred: "△ 推断", AI提炼: "〇 提炼", AI推断: "△ 推断" };
+  // 来源标记：explicit/老师明确表达 不显示；inferred/AI归纳 显示
+  const SRC_MARKS = { inferred: "△ 推断" };
   const srcMark = (s) =>
     SRC_MARKS[s] ? ` <span style="font-size:10px;color:#9499a0;font-weight:400">${SRC_MARKS[s]}</span>` : "";
   // markdown 导出用纯文本来源标记
-  const SRC_LABELS = { inferred: "（推断）", AI提炼: "（提炼）", AI推断: "（推断）" };
-  const srcLabel = (s) => SRC_LABELS[s] || "";
-  const legacyMark = (p) =>
-    p.paragraph_id ? "" : ' <span style="font-size:10px;color:#9499a0;font-weight:400">旧版</span>';
+  const srcLabel = (s) => (s === "inferred" ? "（推断）" : "");
 
   // 由 paragraph_ids 反查精读文稿段落得到时间区间
   const timeOf = (ids) => {
@@ -116,6 +225,34 @@
     if (!list.length) return null;
     return { time: Math.min(...list.map((p) => p.start)), end: Math.max(...list.map((p) => p.end)) };
   };
+
+  function suspectsHtml() {
+    if (qualityStatus === "need_retranscribe") {
+      return `<div class="quality-card danger">
+        <div class="quality-title">字幕疑似缺失，待重新转写</div>
+        <div class="quality-text">请下载音频后使用外部转写工具校对，再上传新的 SRT/VTT 整份替换当前字幕。</div>
+        <div class="quality-actions"><button class="btn" data-dl-audio type="button">下载音频</button><button class="btn" data-upload-srt type="button">上传 SRT/VTT</button></div>
+      </div>`;
+    }
+    if (qualityStatus !== "suspect" || !suspects.length) return "";
+    const pending = suspects.filter((s) => !s.status || s.status === "pending").length;
+    const rows = suspects
+      .map((s) => {
+        const actions =
+          s.status === "ok"
+            ? '<span class="corr-tag ok">没问题</span>'
+            : s.status === "missing"
+              ? '<span class="corr-tag unresolved">确实漏了</span>'
+              : `<button class="watch" data-t="${s.start}" type="button">播放这段</button><button class="watch" data-suspect-ok="${s.id}" type="button">没问题</button><button class="watch" data-suspect-missing="${s.id}" type="button">确实漏了</button>`;
+        return `<div class="quality-row"><span class="corr-time">${fmt(s.start)}–${fmt(s.end)}</span><span class="quality-gap">间隔 ${s.gap}s</span>${actions}</div>`;
+      })
+      .join("");
+    return `<div class="quality-card">
+      <div class="quality-title">发现 ${pending || suspects.length} 处疑似漏句，请听一下确认</div>
+      ${rows}
+      <div class="quality-note">不确认也可以直接生成文稿（将标记「基于未确认字幕」）</div>
+    </div>`;
+  }
 
   function subsHtml() {
     const hasSubs = subs.length > 0;
@@ -129,6 +266,7 @@
               `<div class="line${i === activeIdx ? " active" : ""}">
         <span class="time">${fmt(s.t)}</span><span class="text">${s.text}</span>
         <button class="watch" data-t="${s.t}" type="button">看点</button>
+        <button class="watch" data-edit-sub="${i}" type="button">改字</button>
       </div>`,
           )
           .join("")
@@ -139,9 +277,67 @@
         <button class="btn" id="uploadSrt" type="button">${hasSubs ? "上传/替换字幕" : "上传 SRT/VTT"}</button>
         <button class="btn" id="dlVideo" type="button">下载音频</button>
       </div>
-      <div class="sub-tip">字幕有缺失？下载音频 → 用转录工具（可人工校对）生成 SRT/VTT → 上传替换。替换会生成新字幕版本，已有文稿/纲要需重新生成。</div>
+      <div class="sub-tip">字幕有缺失？下载音频 → 用转录工具（可人工校对）生成 SRT/VTT → 上传替换。替换后会清除已有纠错记录，文稿/纲要需重新生成。</div>
       <div id="dlLinks"></div>`;
-    return hasSubs ? `${header}${lines}${tools}` : `${header}${tools}`;
+    return hasSubs ? `${header}${suspectsHtml()}${lines}${tools}` : `${header}${tools}`;
+  }
+
+  const escHtml = (v) =>
+    String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+  function segTime(segmentId, fallbackTime) {
+    if (Number.isFinite(fallbackTime)) return fallbackTime;
+    const m = /^s(\d+)$/.exec(segmentId || "");
+    if (!m) return null;
+    const s = subs[Number(m[1]) - 1];
+    return s ? s.t : null;
+  }
+
+  function correctionsHtml() {
+    const active = corrections.filter((c) => c.origin !== "user" && (c.status === "applied" || c.status === "confirmed"));
+    const unresolvedVisible = unresolved.filter((u) => u.status !== "dismissed");
+    if (!active.length && !unresolvedVisible.length) return "";
+    const pending = active.filter((c) => c.status === "applied").length;
+    const corrItems = active.map((c) => {
+      const confirmed = c.status === "confirmed";
+      const t = segTime(c.segmentId, c.time);
+      const source = c.origin === "glossary" ? "术语表" : "模型";
+      return `<div class="corr-item">
+        <div class="corr-line"><span class="corr-tag ${confirmed ? "ok" : "pending"}">${confirmed ? "已确认" : "待确认"}</span>${t !== null ? `<span class="corr-time">${fmt(t)}</span>` : ""}<span class="corr-source">${source}</span></div>
+        <div class="corr-text"><span class="corr-before">${escHtml(c.before)}</span> → <span class="corr-after">${escHtml(c.after)}</span></div>
+        ${c.reason ? `<div class="corr-reason">${escHtml(c.reason)}</div>` : ""}
+        <div class="corr-actions">${confirmed ? "" : `<button class="watch" data-confirm-corr="${c.id}" type="button">确认</button>`}<button class="watch" data-reject-corr="${c.id}" type="button">撤销</button></div>
+      </div>`;
+    });
+    const unresolvedItems = unresolvedVisible.map((u) => {
+      const t = segTime(u.source_segment_ids?.[0], u.time);
+      return `<div class="corr-item">
+        <div class="corr-line"><span class="corr-tag unresolved">待核实</span>${t !== null ? `<span class="corr-time">${fmt(t)}</span>` : ""}</div>
+        <div class="corr-text">${escHtml(u.original_text)}</div>
+        ${u.reason ? `<div class="corr-reason">${escHtml(u.reason)}</div>` : ""}
+        <div class="corr-actions"><button class="watch" data-dismiss-unresolved="${escHtml(u.uid)}" type="button">保留原样</button></div>
+      </div>`;
+    });
+    return `<div class="corr-panel">
+      <div class="corr-head">纠错与存疑${pending ? ` · ${pending} 条待确认` : ""}</div>
+      ${corrItems.join("")}${unresolvedItems.join("")}
+    </div>`;
+  }
+
+  function glossaryHtml() {
+    if (!glossaryEntries.length) return "";
+    const items = glossaryEntries
+      .map((e) => {
+        const confirmed = e.status === "confirmed";
+        return `<div class="glossary-item">
+          <div class="glossary-term">${escHtml(e.term)} <span class="corr-tag ${confirmed ? "ok" : "pending"}">${confirmed ? "已确认" : "待确认"}</span>${e.source === "course_public" ? ' <span class="corr-source">公共</span>' : ""}</div>
+          ${e.aliases?.length ? `<div class="corr-reason">别名：${escHtml(e.aliases.join("、"))}</div>` : ""}
+          ${e.explanation ? `<div class="corr-text">${escHtml(e.explanation)}</div>` : ""}
+          <div class="corr-actions">${confirmed ? "" : `<button class="watch" data-confirm-glossary="${escHtml(e.id)}" type="button">确认</button>`}<button class="watch" data-edit-glossary="${escHtml(e.id)}" type="button">编辑</button><button class="watch" data-delete-glossary="${escHtml(e.id)}" type="button">删除</button></div>
+        </div>`;
+      })
+      .join("");
+    return `<div class="glossary-panel"><div class="glossary-head">本课术语表 · ${glossaryEntries.length} 条 <button class="watch" id="addGlossary" type="button">+ 添加</button></div>${items}</div>`;
   }
 
   function docSegmentsHtml() {
@@ -149,19 +345,21 @@
       return `
       <div class="gen-area">
         <div class="empty">该视频尚未生成精读文稿</div>
-        <button class="btn" id="genDoc" type="button">生成精读文稿</button>
+        <button class="btn" id="genContent" type="button">生成精读文稿与核心纲要</button>
       </div>`;
     return `
-      <div class="card-meta">AI 整理 · 点击「观看」定位 · 「展开」看全文${fromPublic.document ? " · 来源：公开版" : ""}${docStale ? ' <span class="stale-mark">待更新</span>' : ""}
-        <button class="btn" id="regenDoc" type="button">重新生成</button>
+      <div class="card-meta">AI 整理 · 点击「观看」定位 · 「展开」看全文${fromPublic.document ? " · 来源：公开版" : ""}${docStale ? ' <span class="stale-mark">待更新</span>' : ""}${docUnconfirmed ? ' <span class="stale-mark">基于未确认字幕</span>' : ""}
+        <button class="btn" id="regenContent" type="button">重新生成</button>
         <button class="btn" id="exportDoc" type="button">导出 Markdown</button>
       </div>
+      ${correctionsHtml()}
+      ${glossaryHtml()}
       ${docSegments
         .map((d, i) => {
           const open = docExpanded[i] === true;
           return `
         <div class="doc-line${open ? " expanded" : ""}${i === docActiveIdx ? " active" : ""}" data-doc-idx="${i}">
-          <div class="doc-title">${d.title}${legacyMark(d)} <button class="watch" data-dt="${d.start}" type="button">观看</button> <button class="watch" data-doc-toggle="${i}" type="button">${open ? "收起" : "展开"}</button></div>
+          <div class="doc-title">${d.title} <button class="watch" data-dt="${d.start}" type="button">观看</button> <button class="watch" data-edit-title="${i}" type="button">改标题</button> <button class="watch" data-doc-toggle="${i}" type="button">${open ? "收起" : "展开"}</button></div>
           <div class="card-meta">${fmt(d.start)}–${fmt(d.end)}</div>
           <div class="card-body doc-body">${d.body || d.content}</div>
         </div>`;
@@ -208,72 +406,60 @@
       const t = timeOf(ids);
       return t ? ` \`(${fmt(t.time)}–${fmt(t.end)})\`` : "";
     };
-    if (Array.isArray(outlineNodes)) {
-      // 旧数据兼容
-      outlineNodes.forEach((n) => {
+    const s = outlineNodes;
+    if (s.one_sentence_summary) {
+      lines.push("## 一句话概括", "", s.one_sentence_summary, "");
+    }
+    if (s.core_questions?.length) {
+      lines.push("## 核心问题", "");
+      s.core_questions.forEach((q) => {
         lines.push(
-          `## ${n.title}${n.time !== undefined ? ` \`(${fmt(n.time)}–${fmt(n.end || n.time)})\`` : ""}${srcLabel(n.source)}`,
+          `- ${q.importance === "primary" ? "**[核心]** " : ""}${q.question}${timeRange(q.paragraph_ids)}${srcLabel(q.source_type)}`,
         );
-        lines.push("");
-        (n.content || "").split("\n").forEach((p) => p.trim() && lines.push(p.trim()));
+      });
+      lines.push("");
+    }
+    if (s.argument_structure?.nodes?.length) {
+      lines.push("## 论证结构", "");
+      if (s.argument_structure.description) {
+        lines.push(`> ${s.argument_structure.description}`, "");
+      }
+      s.argument_structure.nodes.forEach((n, i) => {
+        lines.push(
+          `### ${i + 1}. ${n.title}${NODE_TYPE_LABELS[n.node_type] ? ` [${NODE_TYPE_LABELS[n.node_type]}]` : ""}${timeRange(n.paragraph_ids)}${srcLabel(n.source_type)}`,
+        );
+        if (n.content) {
+          lines.push("");
+          n.content.split("\n").forEach((p) => p.trim() && lines.push(p.trim()));
+        }
         lines.push("");
       });
-    } else {
-      const s = outlineNodes;
-      if (s.one_sentence_summary) {
-        lines.push("## 一句话概括", "", s.one_sentence_summary, "");
-      }
-      if (s.core_questions?.length) {
-        lines.push("## 核心问题", "");
-        s.core_questions.forEach((q) => {
-          lines.push(
-            `- ${q.importance === "primary" ? "**[核心]** " : ""}${q.question}${timeRange(q.paragraph_ids)}${srcLabel(q.source_type)}`,
-          );
-        });
+    }
+    if (s.key_concepts?.length) {
+      lines.push("## 关键概念", "");
+      s.key_concepts.forEach((k) => {
+        lines.push(`- **${k.name}**${timeRange(k.paragraph_ids)}`);
+        const parts = [];
+        if (k.explanation) parts.push(k.explanation);
+        if (k.distinction) parts.push(`辨析：${k.distinction}`);
+        parts.forEach((p) => p.split("\n").forEach((l) => l.trim() && lines.push(`  ${l.trim()}`)));
         lines.push("");
-      }
-      if (s.argument_structure?.nodes?.length) {
-        lines.push("## 论证结构", "");
-        if (s.argument_structure.description) {
-          lines.push(`> ${s.argument_structure.description}`, "");
-        }
-        s.argument_structure.nodes.forEach((n, i) => {
-          lines.push(
-            `### ${i + 1}. ${n.title}${NODE_TYPE_LABELS[n.node_type] ? ` [${NODE_TYPE_LABELS[n.node_type]}]` : ""}${timeRange(n.paragraph_ids)}${srcLabel(n.source_type)}`,
-          );
-          if (n.content) {
-            lines.push("");
-            n.content.split("\n").forEach((p) => p.trim() && lines.push(p.trim()));
-          }
-          lines.push("");
-        });
-      }
-      if (s.key_concepts?.length) {
-        lines.push("## 关键概念", "");
-        s.key_concepts.forEach((k) => {
-          lines.push(`- **${k.name}**${timeRange(k.paragraph_ids)}`);
-          const parts = [];
-          if (k.explanation) parts.push(k.explanation);
-          if (k.distinction) parts.push(`辨析：${k.distinction}`);
-          parts.forEach((p) => p.split("\n").forEach((l) => l.trim() && lines.push(`  ${l.trim()}`)));
-          lines.push("");
-        });
-      }
-      if (s.key_judgments?.length) {
-        lines.push("## 关键判断", "");
-        s.key_judgments.forEach((j) => {
-          lines.push(`- ${j.content}${timeRange(j.paragraph_ids)}${srcLabel(j.source_type)}`);
-        });
+      });
+    }
+    if (s.key_judgments?.length) {
+      lines.push("## 关键判断", "");
+      s.key_judgments.forEach((j) => {
+        lines.push(`- ${j.content}${timeRange(j.paragraph_ids)}${srcLabel(j.source_type)}`);
+      });
+      lines.push("");
+    }
+    if (s.misunderstanding_points?.length) {
+      lines.push("## 易误解点", "");
+      s.misunderstanding_points.forEach((m) => {
+        lines.push(`- **${m.description}**${timeRange(m.paragraph_ids)}`);
+        if (m.clarification) lines.push(`  澄清：${m.clarification}`);
         lines.push("");
-      }
-      if (s.misunderstanding_points?.length) {
-        lines.push("## 易误解点", "");
-        s.misunderstanding_points.forEach((m) => {
-          lines.push(`- **${m.description}**${timeRange(m.paragraph_ids)}`);
-          if (m.clarification) lines.push(`  澄清：${m.clarification}`);
-          lines.push("");
-        });
-      }
+      });
     }
     const md = lines.join("\n");
     const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
@@ -375,19 +561,111 @@
     );
   }
 
-  function outlineLegacyHtml(nodes) {
-    return `
-      <div class="card-meta">AI 提炼 · 点击「观看」定位${fromPublic.outline ? " · 来源：公开版" : ""}${outlineStale ? ' <span class="stale-mark">待更新</span>' : ""} <button class="btn" id="regenOutline" type="button">重新生成</button> <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
-      ${nodes
-        .map(
-          (n) => `
-        <div class="doc-line">
-          <div class="doc-title">${n.title}${srcMark(n.source)}</div>
-          <div class="card-body">${n.content || ""}</div>
-          <div class="card-meta">${fmt(n.time)}–${fmt(n.end || n.time)} <button class="watch" data-t="${n.time}" type="button">观看</button></div>
-        </div>`,
-        )
-        .join("")}`;
+  function outlineList(draft, key) {
+    return key === "argument_nodes" ? draft.argument_structure?.nodes || [] : draft[key] || [];
+  }
+
+  function setOutlineList(draft, key, arr) {
+    if (key === "argument_nodes") {
+      draft.argument_structure = { ...(draft.argument_structure || {}), nodes: arr };
+    } else {
+      draft[key] = arr;
+    }
+  }
+
+  function outlineBlankItem(key) {
+    if (key === "core_questions")
+      return { question_id: "", question: "新问题", importance: "secondary", source_type: "inferred", paragraph_ids: [] };
+    if (key === "argument_nodes")
+      return {
+        node_id: "",
+        title: "新节点",
+        content: "",
+        node_type: "other",
+        source_type: "inferred",
+        relation_to_previous: "sequence",
+        paragraph_ids: [],
+      };
+    if (key === "key_concepts")
+      return { concept_id: "", name: "新概念", explanation: "", distinction: "", paragraph_ids: [] };
+    if (key === "key_judgments") return { judgment_id: "", content: "新判断", source_type: "inferred", paragraph_ids: [] };
+    return { description: "新易误解点", clarification: "", paragraph_ids: [] };
+  }
+
+  function outlineTextInput(listKey, idx, prop, value, placeholder = "", multiline = false) {
+    const attrs = `data-o-list="${listKey}" data-o-idx="${idx}" data-o-prop="${prop}"`;
+    if (multiline) {
+      return `<textarea class="outline-input" ${attrs} rows="2" placeholder="${escHtml(placeholder)}">${escHtml(value)}</textarea>`;
+    }
+    return `<input class="outline-input" ${attrs} value="${escHtml(value)}" placeholder="${escHtml(placeholder)}">`;
+  }
+
+  function outlineSourceSelect(listKey, idx, prop, value) {
+    return `<select class="outline-select" data-o-list="${listKey}" data-o-idx="${idx}" data-o-prop="${prop}">
+      <option value="explicit"${value !== "inferred" ? " selected" : ""}>老师明确表达</option>
+      <option value="inferred"${value === "inferred" ? " selected" : ""}>AI 归纳</option>
+    </select>`;
+  }
+
+  function outlineEditListHtml(draft, key, label, renderItem) {
+    const arr = outlineList(draft, key);
+    return `<div class="outline-edit-section">
+      <div class="outline-edit-title">${label}</div>
+      ${arr.map((item, i) => `<div class="outline-edit-item">${renderItem(item || {}, i)}<div class="outline-edit-row"><button class="watch" data-o-del="${key}:${i}" type="button">删除</button></div></div>`).join("")}
+      <button class="btn" data-o-add="${key}" type="button">+ 添加</button>
+    </div>`;
+  }
+
+  function outlineEditHtml(d) {
+    const pos = d.course_position || {};
+    const sections = [
+      `<div class="outline-edit-section"><div class="outline-edit-title">一句话概括</div><textarea class="outline-input" data-o-field="summary" rows="2">${escHtml(d.one_sentence_summary || "")}</textarea></div>`,
+      `<div class="outline-edit-section"><div class="outline-edit-title">课程位置</div><input class="outline-input" data-o-pos="description" value="${escHtml(pos.description === "unknown" ? "" : pos.description || "")}"></div>`,
+      outlineEditListHtml(d, "core_questions", "核心问题", (item, i) => {
+        return `${outlineTextInput("core_questions", i, "question", item.question || "")}
+          <div class="outline-edit-row">${outlineSourceSelect("core_questions", i, "source_type", item.source_type)}</div>`;
+      }),
+      outlineEditListHtml(d, "argument_nodes", "论证结构", (item, i) => {
+        return `${outlineTextInput("argument_nodes", i, "title", item.title || "")}
+          ${outlineTextInput("argument_nodes", i, "content", item.content || "", "", true)}
+          <div class="outline-edit-row">${outlineSourceSelect("argument_nodes", i, "source_type", item.source_type)}</div>`;
+      }),
+      outlineEditListHtml(d, "key_concepts", "关键概念", (item, i) => {
+        return `${outlineTextInput("key_concepts", i, "name", item.name || "")}
+          ${outlineTextInput("key_concepts", i, "explanation", item.explanation || "", "解释", true)}
+          ${outlineTextInput("key_concepts", i, "distinction", item.distinction || "", "辨析", true)}`;
+      }),
+      outlineEditListHtml(d, "key_judgments", "关键判断", (item, i) => {
+        return `${outlineTextInput("key_judgments", i, "content", item.content || "")}
+          <div class="outline-edit-row">${outlineSourceSelect("key_judgments", i, "source_type", item.source_type)}</div>`;
+      }),
+      outlineEditListHtml(d, "misunderstanding_points", "易误解点", (item, i) => {
+        return `${outlineTextInput("misunderstanding_points", i, "description", item.description || "")}
+          ${outlineTextInput("misunderstanding_points", i, "clarification", item.clarification || "", "澄清", true)}`;
+      }),
+    ];
+    return sections.join("");
+  }
+
+  function syncOutlineDraftFromDom() {
+    if (!outlineDraft) return;
+    const summary = document.querySelector('[data-o-field="summary"]');
+    if (summary) outlineDraft.one_sentence_summary = summary.value;
+    const pos = document.querySelector('[data-o-pos="description"]');
+    if (pos) {
+      outlineDraft.course_position = {
+        ...(outlineDraft.course_position || {}),
+        description: pos.value.trim() || "unknown",
+      };
+    }
+    document.querySelectorAll("[data-o-list][data-o-idx][data-o-prop]").forEach((input) => {
+      const listKey = input.dataset.oList;
+      const idx = Number(input.dataset.oIdx);
+      const prop = input.dataset.oProp;
+      const arr = outlineList(outlineDraft, listKey);
+      if (!arr[idx]) return;
+      arr[idx][prop] = input.value;
+    });
   }
 
   function outlineHtml() {
@@ -395,11 +673,18 @@
       return `
       <div class="gen-area">
         <div class="empty">该视频尚未生成核心纲要</div>
-        <button class="btn" id="genOutline" type="button">生成核心纲要</button>
+        <button class="btn" id="genContent" type="button">生成精读文稿与核心纲要</button>
       </div>`;
-    if (Array.isArray(outlineNodes)) return outlineLegacyHtml(outlineNodes); // 旧数据兼容
+    if (outlineEditing && outlineDraft) {
+      return `
+      <div class="card-meta">编辑核心纲要（文本 / 来源标记 / 增删条目）
+        <button class="btn" id="saveOutline" type="button">保存纲要</button>
+        <button class="btn" id="cancelOutline" type="button">取消</button>
+      </div>
+      ${outlineEditHtml(outlineDraft)}`;
+    }
     return `
-      <div class="card-meta">AI 提炼 · 点击「观看」定位${fromPublic.outline ? " · 来源：公开版" : ""}${outlineStale ? ' <span class="stale-mark">待更新</span>' : ""} <button class="btn" id="regenOutline" type="button">重新生成</button> <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
+      <div class="card-meta">AI 提炼 · 点击「观看」定位${fromPublic.outline ? " · 来源：公开版" : ""}${outlineStale ? ' <span class="stale-mark">待更新</span>' : ""}${outlineManuallyEdited ? ' <span class="stale-mark">已手动修改</span>' : ""} <button class="btn" id="editOutline" type="button">编辑</button> <button class="btn" id="regenContent" type="button">重新生成</button> <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
       ${outlineStructuredHtml(outlineNodes)}`;
   }
 
@@ -420,6 +705,8 @@
   // ---------- 渲染 ----------
   function render() {
     const body = el("body");
+    const selBtn = el("docSelEdit");
+    if (selBtn) selBtn.style.display = "none";
     el("modeBar").style.display = layout === "C" ? "flex" : "none";
     el("tabBar").style.display = layout === "A" ? "flex" : "none";
     el("layoutSwitch").textContent = layout === "C" ? "⇄ 内容" : "⇄ 学习";
@@ -430,9 +717,9 @@
             docSegments
               ? `<div class="card-head">精读文稿</div>${docSegmentsHtml()}`
               : `
-            <div class="card-head">精读文稿 <button class="btn" id="genDoc" type="button">生成</button></div>
+            <div class="card-head">精读文稿 <button class="btn" id="genContent" type="button">生成</button></div>
             <div class="card-meta">由 AI 从字幕整理 · 点击「观看」定位</div>
-            <div class="card-body">点击「生成」整理当前视频的授课实录。</div>`
+            <div class="card-body">点击「生成」整理当前视频的授课实录，并同时生成核心纲要。</div>`
           }
           </div>
           <div id="subs">${subsHtml()}</div>`;
@@ -581,8 +868,10 @@
       for (const [i, key] of keys.entries()) {
         const rec = r.videos[key];
         const contents = {};
-        if (rec.subtitle?.items?.length) contents.subtitle = { items: rec.subtitle.items, source: rec.subtitle.source || "platform_ai" };
-        if (rec.document?.segments?.length) contents.document = { segments: rec.document.segments, meta: rec.document.meta || {} };
+        if (rec.subtitle?.items?.length)
+          contents.subtitle = { items: rec.subtitle.items, source: rec.subtitle.source || "platform_ai" };
+        if (rec.document?.segments?.length)
+          contents.document = { segments: rec.document.segments, meta: rec.document.meta || {} };
         if (rec.outline?.nodes) contents.outline = { nodes: rec.outline.nodes };
         if (!Object.keys(contents).length) continue;
         const [bvid, cid] = key.split(":");
@@ -592,7 +881,7 @@
         const page = sameBvid ? pg?.page || (lastInfo.cid === cid ? lastInfo.page : null) : null;
         const series_id = sameBvid ? lastInfo.seriesId || null : null;
         const course_title = sameBvid ? lastInfo.courseTitle || null : null;
-        const sort_order = sameBvid && lastInfo.cid === cid ? lastInfo.sortOrder ?? null : null;
+        const sort_order = sameBvid && lastInfo.cid === cid ? (lastInfo.sortOrder ?? null) : null;
         const cover_url = sameBvid ? lastInfo.cover || null : null;
         el("status").textContent = `正在同步 ${i + 1}/${keys.length}…`;
         const res = await cloudApi("POST", `/keban/videos/${bvid}/${cid}`, {
@@ -619,48 +908,313 @@
   // ---------- 动作 ----------
   let busy = false; // 生成期间防重复点击
   let syncing = false; // 全量同步期间防重复点击
-  const hasOutline = (n) => n && (Array.isArray(n) ? n.length : !!n.argument_structure);
-  async function generateDoc() {
-    if (busy) return;
-    busy = true;
-    el("status").textContent = "正在生成精读文稿（AI 整理中）…";
-    try {
-      const r = await send({ type: "GENERATE_DOCUMENT" });
-      if (r?.ok && r.segments?.length) {
-        docSegments = r.segments;
-        docStale = false;
-        el("status").textContent = "精读文稿已生成";
-      } else {
-        el("status").textContent = (r && r.error) || "生成失败";
-      }
-    } finally {
-      busy = false;
-      render();
-    }
-  }
-  async function generateOutline() {
-    if (busy) return;
-    busy = true;
-    el("status").textContent = "正在生成核心纲要…";
-    try {
-      const r = await send({ type: "GENERATE_OUTLINE" });
-      if (r?.ok && hasOutline(r.nodes)) {
-        outlineNodes = r.nodes;
-        outlineStale = false;
-        el("status").textContent = "核心纲要已生成";
-      } else {
-        el("status").textContent = (r && r.error) || "生成失败";
-      }
-    } finally {
-      busy = false;
-      render();
-    }
-  }
-  let pendingSrt = null; // 待确认替换的字幕文本
 
-  function closeSrtConfirm() {
-    pendingSrt = null;
+  function openConfirm({ title, text, okText = "确认", onOk }) {
+    el("srtConfirmTitle").textContent = title;
+    el("srtConfirmText").textContent = text;
+    el("srtConfirmOk").textContent = okText;
+    confirmAction = onOk;
+    el("srtConfirm").style.display = "flex";
+  }
+
+  function closeConfirm() {
+    confirmAction = null;
     el("srtConfirm").style.display = "none";
+  }
+
+  async function generateContent() {
+    if (busy) return;
+    if (outlineManuallyEdited && outlineNodes) {
+      openConfirm({
+        title: "覆盖手动修改",
+        text: "重新生成将覆盖你手动修改的核心纲要，是否继续？",
+        okText: "继续生成",
+        onOk: () => runGenerateContent(),
+      });
+      return;
+    }
+    return runGenerateContent();
+  }
+
+  async function runGenerateContent() {
+    if (busy) return;
+    busy = true;
+    el("status").textContent = "正在生成精读文稿与核心纲要（AI 整理中）…";
+    try {
+      const r = await send({ type: "GENERATE_CONTENT" });
+      if (r?.ok && r.segments?.length && r.nodes && !Array.isArray(r.nodes)) {
+        if (Array.isArray(r.subtitles)) subs = r.subtitles;
+        docSegments = r.segments;
+        outlineNodes = r.nodes;
+        corrections = Array.isArray(r.corrections) ? r.corrections : [];
+        unresolved = Array.isArray(r.unresolved) ? r.unresolved.filter((u) => u.status !== "dismissed") : [];
+        if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
+        docStale = false;
+        outlineStale = false;
+        docUnconfirmed = !!r.basedOnUnconfirmed;
+        outlineManuallyEdited = false;
+        outlineEditing = false;
+        outlineDraft = null;
+        fromPublic = { subtitle: false, document: false, outline: false };
+        el("status").textContent = "精读文稿与核心纲要已生成";
+      } else {
+        el("status").textContent = (r && r.error) || "生成失败";
+      }
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  async function confirmCorrection(id) {
+    const r = await send({ type: "CONFIRM_CORRECTION", id });
+    if (r?.ok) {
+      corrections = corrections.map((c) => (c.id === Number(id) || String(c.id) === String(id) ? { ...c, status: "confirmed" } : c));
+      if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
+      el("status").textContent = "已确认纠错";
+      render();
+    } else {
+      el("status").textContent = (r && r.error) || "确认失败";
+    }
+  }
+  async function rejectCorrection(id) {
+    const r = await send({ type: "REJECT_CORRECTION", id });
+    if (r?.ok) {
+      if (Array.isArray(r.subtitles)) subs = r.subtitles;
+      if (Array.isArray(r.corrections)) corrections = r.corrections;
+      if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
+      docStale = !!docSegments;
+      outlineStale = !!outlineNodes;
+      el("status").textContent = docStale || outlineStale ? "已撤销纠错，文稿/纲要待重新生成" : "已撤销纠错";
+      render();
+    } else {
+      el("status").textContent = (r && r.error) || "撤销失败";
+    }
+  }
+  async function dismissUnresolved(uid) {
+    const r = await send({ type: "DISMISS_UNRESOLVED", uid });
+    if (r?.ok) {
+      unresolved = (r.unresolved || unresolved).filter((u) => u.status !== "dismissed");
+      render();
+    } else {
+      el("status").textContent = (r && r.error) || "操作失败";
+    }
+  }
+
+  function openEditModal(state) {
+    editState = state;
+    el("editCandidates").innerHTML = "";
+    el("editInput").style.display = "none";
+    el("editInput2").style.display = "none";
+    el("editSave").style.display = "none";
+    el("editMeta").textContent = "";
+    el("editTitle").textContent = "";
+    el("editInput").placeholder = "";
+    if (state.mode === "sub") {
+      const s = subs[state.index];
+      if (!s) return;
+      el("editTitle").textContent = "修改字幕";
+      el("editMeta").textContent = fmt(s.t);
+      el("editInput").style.display = "";
+      el("editInput").value = s.text;
+      el("editSave").style.display = "";
+    } else if (state.mode === "title") {
+      const d = docSegments && docSegments[state.index];
+      if (!d) return;
+      el("editTitle").textContent = "修改段落标题";
+      el("editMeta").textContent = `${fmt(d.start)}–${fmt(d.end)}`;
+      el("editInput").style.display = "";
+      el("editInput").value = d.title || "";
+      el("editSave").style.display = "";
+    } else if (state.mode === "glossary") {
+      const entry = state.id ? glossaryEntries.find((e) => e.id === state.id) : null;
+      if (state.id && !entry) return;
+      el("editTitle").textContent = state.id ? "编辑术语" : "添加术语";
+      el("editMeta").textContent = "仅保存到你的个人课程术语表，不会修改公共术语表";
+      el("editInput").style.display = "";
+      el("editInput").placeholder = "术语";
+      el("editInput").value = entry ? entry.term || "" : "";
+      el("editInput2").style.display = "";
+      el("editInput2").value = entry ? entry.explanation || "" : "";
+      el("editSave").style.display = "";
+    } else if (state.mode === "candidates") {
+      el("editTitle").textContent = "选择要修改的字幕行";
+      el("editMeta").textContent = `选中文字：${state.query}`;
+      el("editCandidates").innerHTML = state.candidates
+        .map(
+          (c) =>
+            `<button class="cand-item" data-pick-sub="${c.index}" type="button"><span class="cand-time">${fmt(c.t)}</span>${escHtml(c.text)}</button>`,
+        )
+        .join("");
+    } else if (state.mode === "notfound") {
+      el("editTitle").textContent = "未在字幕中找到";
+      el("editMeta").textContent = `选中文字：${state.query}`;
+      el("editCandidates").innerHTML =
+        '<div class="corr-reason">该错误可能来自文稿生成而非字幕。</div><button class="btn" data-regen-content type="button" style="margin-top:8px">重新生成文稿与纲要</button>';
+    }
+    el("editMask").style.display = "flex";
+    if (state.mode === "sub" || state.mode === "title") {
+      el("editInput").focus();
+      el("editInput").select();
+    } else if (state.mode === "glossary") {
+      el("editInput").focus();
+      el("editInput").select();
+    }
+  }
+
+  function closeEditModal() {
+    editState = null;
+    el("editMask").style.display = "none";
+  }
+
+  async function saveEditModal() {
+    if (!editState) return;
+    const text = el("editInput").value.trim();
+    if (editState.mode === "glossary") {
+      if (!text) {
+        el("status").textContent = "术语不能为空";
+        return;
+      }
+      const r = await send({
+        type: "SAVE_GLOSSARY_TERM",
+        id: editState.id || null,
+        term: text,
+        explanation: el("editInput2").value.trim(),
+      });
+      if (r?.ok) {
+        glossaryEntries = Array.isArray(r.entries) ? r.entries : glossaryEntries;
+        closeEditModal();
+        el("status").textContent = "术语已保存";
+        render();
+      } else {
+        el("status").textContent = (r && r.error) || "保存失败";
+      }
+      return;
+    }
+    if (!text) {
+      el("status").textContent = editState.mode === "sub" ? "字幕内容不能为空" : "段落标题不能为空";
+      return;
+    }
+    if (editState.mode === "sub") {
+      const r = await send({ type: "EDIT_SUBTITLE_LINE", index: editState.index, text });
+      if (r?.ok) {
+        if (Array.isArray(r.subtitles)) subs = r.subtitles;
+        if (Array.isArray(r.corrections)) corrections = r.corrections;
+        if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
+        docStale = !!docSegments;
+        outlineStale = !!outlineNodes;
+        closeEditModal();
+        el("status").textContent = docStale || outlineStale ? "字幕已修改，文稿/纲要待重新生成" : "字幕已修改";
+        render();
+      } else {
+        el("status").textContent = (r && r.error) || "保存失败";
+      }
+    } else if (editState.mode === "title") {
+      const r = await send({ type: "EDIT_DOC_TITLE", index: editState.index, title: text });
+      if (r?.ok) {
+        if (Array.isArray(r.segments)) docSegments = r.segments;
+        closeEditModal();
+        el("status").textContent = "段落标题已保存";
+        render();
+      } else {
+        el("status").textContent = (r && r.error) || "保存失败";
+      }
+    }
+  }
+
+  async function locateDocSelection() {
+    const sel = docSel;
+    if (!sel) return;
+    el("docSelEdit").style.display = "none";
+    const seg = docSegments && docSegments[sel.docIdx];
+    const segmentIds = (seg && seg.source_segment_ids) || [];
+    const r = await send({ type: "FIND_SUBTITLE_LINES", segmentIds, query: sel.text });
+    if (!r?.ok) {
+      el("status").textContent = (r && r.error) || "查找字幕行失败";
+      return;
+    }
+    const candidates = Array.isArray(r.candidates) ? r.candidates : [];
+    if (candidates.length === 1) openEditModal({ mode: "sub", index: candidates[0].index });
+    else if (candidates.length > 1) openEditModal({ mode: "candidates", candidates, query: sel.text });
+    else openEditModal({ mode: "notfound", query: sel.text });
+  }
+
+  async function updateSubtitleSuspect(id, status) {
+    const r = await send({ type: "UPDATE_SUBTITLE_SUSPECT", id, status });
+    if (r?.ok) {
+      qualityStatus = r.qualityStatus || qualityStatus;
+      suspects = Array.isArray(r.suspects) ? r.suspects : suspects;
+      el("status").textContent = status === "missing" ? "已标记漏句，请重新转写后上传字幕" : "已确认该区间没问题";
+      render();
+    } else {
+      el("status").textContent = (r && r.error) || "操作失败";
+    }
+  }
+
+  async function confirmGlossaryTerm(id) {
+    const r = await send({ type: "CONFIRM_GLOSSARY_TERM", id });
+    if (r?.ok) {
+      glossaryEntries = Array.isArray(r.entries) ? r.entries : glossaryEntries;
+      el("status").textContent = "术语已确认";
+      render();
+    } else {
+      el("status").textContent = (r && r.error) || "操作失败";
+    }
+  }
+
+  async function deleteGlossaryTerm(id) {
+    const r = await send({ type: "DELETE_GLOSSARY_TERM", id });
+    if (r?.ok) {
+      glossaryEntries = Array.isArray(r.entries) ? r.entries : glossaryEntries;
+      el("status").textContent = "术语已删除";
+      render();
+    } else {
+      el("status").textContent = (r && r.error) || "操作失败";
+    }
+  }
+
+  function startOutlineEdit() {
+    if (!outlineNodes) return;
+    outlineDraft = JSON.parse(JSON.stringify(outlineNodes));
+    outlineEditing = true;
+    render();
+  }
+
+  function outlineEditAdd(key) {
+    syncOutlineDraftFromDom();
+    if (!outlineDraft) return;
+    const arr = outlineList(outlineDraft, key);
+    setOutlineList(outlineDraft, key, [...arr, outlineBlankItem(key)]);
+    render();
+  }
+
+  function outlineEditDelete(key, idx) {
+    syncOutlineDraftFromDom();
+    if (!outlineDraft) return;
+    const arr = outlineList(outlineDraft, key);
+    setOutlineList(
+      outlineDraft,
+      key,
+      arr.filter((_, i) => i !== idx),
+    );
+    render();
+  }
+
+  async function saveOutlineEdit() {
+    if (!outlineDraft) return;
+    syncOutlineDraftFromDom();
+    const r = await send({ type: "SAVE_OUTLINE", nodes: outlineDraft });
+    if (r?.ok) {
+      outlineNodes = r.nodes;
+      outlineManuallyEdited = true;
+      outlineEditing = false;
+      outlineDraft = null;
+      fromPublic.outline = false;
+      el("status").textContent = "核心纲要已保存";
+      render();
+    } else {
+      el("status").textContent = (r && r.error) || "保存失败";
+    }
   }
 
   async function submitSrtText(text) {
@@ -669,11 +1223,15 @@
       if (r?.ok && r.subtitles?.length) {
         subs = r.subtitles;
         activeIdx = -1;
+        corrections = [];
+        unresolved = [];
+        qualityStatus = "ready";
+        suspects = [];
         docStale = !!docSegments;
         outlineStale = !!outlineNodes;
         fromPublic.subtitle = false;
         el("status").textContent =
-          docStale || outlineStale ? "字幕已替换（新版本），文稿/纲要待重新生成" : "字幕就绪（用户上传）";
+          docStale || outlineStale ? "字幕已替换，文稿/纲要待重新生成" : "字幕就绪（用户上传）";
         render();
       } else {
         el("status").textContent = (r && r.error) || "上传失败";
@@ -685,7 +1243,9 @@
 
   function srtPreviewText(items) {
     const clip = (t) => {
-      const one = String(t || "").replace(/\s+/g, " ").trim();
+      const one = String(t || "")
+        .replace(/\s+/g, " ")
+        .trim();
       return one.length > 48 ? one.slice(0, 48) + "…" : one;
     };
     const picked = items.length <= 3 ? items : [items[0], items[1], items[items.length - 1]];
@@ -706,22 +1266,23 @@
         el("status").textContent = "字幕解析失败，请检查 SRT/VTT 格式";
         return;
       }
-      pendingSrt = text;
       const replacing = subs.length > 0;
-      el("srtConfirmTitle").textContent = replacing ? "替换字幕" : "上传字幕";
-      el("srtConfirmOk").textContent = replacing ? "确认替换" : "确认上传";
       const lines = [
         replacing ? `将用「${f.name}」替换当前 ${subs.length} 条字幕：` : `将用「${f.name}」上传字幕：`,
         `· 新字幕共 ${items.length} 条，开头内容预览：`,
         srtPreviewText(items),
       ];
       if (replacing) {
-        lines.push("· 保存为新字幕版本（旧版本保留在本地）");
         lines.push("· 已有精读文稿/核心纲要将标记待更新，需重新生成");
+        lines.push("· 已有字幕纠错记录将被清除");
         lines.push("· 登录状态下会自动同步并覆盖云端最新字幕");
       }
-      el("srtConfirmText").textContent = lines.join("\n");
-      el("srtConfirm").style.display = "flex";
+      openConfirm({
+        title: replacing ? "替换字幕" : "上传字幕",
+        text: lines.join("\n"),
+        okText: replacing ? "确认替换" : "确认上传",
+        onOk: () => submitSrtText(text),
+      });
     };
     input.click();
   }
@@ -744,11 +1305,13 @@
     // 显性观看（不冒泡干扰文本选中）
     const tBtn = e.target.closest("[data-t]");
     if (tBtn) {
+      track("seek_click", { payload: { kind: tBtn.closest("#subs") ? "subtitle" : "outline" } });
       send({ type: "SEEK_TO", time: Number(tBtn.dataset.t) });
       return;
     }
     const dwt = e.target.closest("[data-dt]");
     if (dwt) {
+      track("seek_click", { payload: { kind: "document" } });
       send({ type: "SEEK_TO", time: Number(dwt.dataset.dt) });
       return;
     }
@@ -759,16 +1322,112 @@
       render();
       return;
     }
-    if (e.target.closest("#genDoc") || e.target.closest("#regenDoc")) generateDoc();
-    if (e.target.closest("#genOutline") || e.target.closest("#regenOutline")) generateOutline();
-    if (e.target.closest("#uploadSrt")) uploadSrtFlow();
-    if (e.target.closest("#dlVideo")) dlVideoFlow();
-    if (e.target.closest("#srtConfirmCancel")) closeSrtConfirm();
-    if (e.target.closest("#srtConfirmOk")) {
-      const text = pendingSrt;
-      closeSrtConfirm();
-      if (text) submitSrtText(text);
+    if (e.target.closest("#genContent") || e.target.closest("#regenContent")) {
+      track("generate_click", {
+        payload: { type: "content", action: e.target.closest("#regenContent") ? "regenerate" : "generate" },
+      });
+      generateContent();
+      return;
     }
+    const confirmBtn = e.target.closest("[data-confirm-corr]");
+    if (confirmBtn) {
+      confirmCorrection(confirmBtn.dataset.confirmCorr);
+      return;
+    }
+    const rejectBtn = e.target.closest("[data-reject-corr]");
+    if (rejectBtn) {
+      rejectCorrection(rejectBtn.dataset.rejectCorr);
+      return;
+    }
+    const dismissBtn = e.target.closest("[data-dismiss-unresolved]");
+    if (dismissBtn) {
+      dismissUnresolved(dismissBtn.dataset.dismissUnresolved);
+      return;
+    }
+    const editSubBtn = e.target.closest("[data-edit-sub]");
+    if (editSubBtn) {
+      openEditModal({ mode: "sub", index: Number(editSubBtn.dataset.editSub) });
+      return;
+    }
+    const editTitleBtn = e.target.closest("[data-edit-title]");
+    if (editTitleBtn) {
+      openEditModal({ mode: "title", index: Number(editTitleBtn.dataset.editTitle) });
+      return;
+    }
+    const pickSubBtn = e.target.closest("[data-pick-sub]");
+    if (pickSubBtn) {
+      openEditModal({ mode: "sub", index: Number(pickSubBtn.dataset.pickSub) });
+      return;
+    }
+    if (e.target.closest("[data-regen-content]")) {
+      closeEditModal();
+      generateContent();
+      return;
+    }
+    const suspectOk = e.target.closest("[data-suspect-ok]");
+    if (suspectOk) {
+      updateSubtitleSuspect(suspectOk.dataset.suspectOk, "ok");
+      return;
+    }
+    const suspectMissing = e.target.closest("[data-suspect-missing]");
+    if (suspectMissing) {
+      updateSubtitleSuspect(suspectMissing.dataset.suspectMissing, "missing");
+      return;
+    }
+    const confirmGlossary = e.target.closest("[data-confirm-glossary]");
+    if (confirmGlossary) {
+      confirmGlossaryTerm(confirmGlossary.dataset.confirmGlossary);
+      return;
+    }
+    const deleteGlossary = e.target.closest("[data-delete-glossary]");
+    if (deleteGlossary) {
+      deleteGlossaryTerm(deleteGlossary.dataset.deleteGlossary);
+      return;
+    }
+    const editGlossary = e.target.closest("[data-edit-glossary]");
+    if (editGlossary) {
+      openEditModal({ mode: "glossary", id: editGlossary.dataset.editGlossary });
+      return;
+    }
+    if (e.target.closest("#addGlossary")) {
+      openEditModal({ mode: "glossary", id: null });
+      return;
+    }
+    if (e.target.closest("#editOutline")) {
+      startOutlineEdit();
+      return;
+    }
+    if (e.target.closest("#saveOutline")) {
+      saveOutlineEdit();
+      return;
+    }
+    if (e.target.closest("#cancelOutline")) {
+      outlineEditing = false;
+      outlineDraft = null;
+      render();
+      return;
+    }
+    const addOutlineBtn = e.target.closest("[data-o-add]");
+    if (addOutlineBtn) {
+      outlineEditAdd(addOutlineBtn.dataset.oAdd);
+      return;
+    }
+    const delOutlineBtn = e.target.closest("[data-o-del]");
+    if (delOutlineBtn) {
+      const [key, idx] = String(delOutlineBtn.dataset.oDel).split(":");
+      outlineEditDelete(key, Number(idx));
+      return;
+    }
+    if (e.target.closest("#uploadSrt") || e.target.closest("[data-upload-srt]")) uploadSrtFlow();
+    if (e.target.closest("#dlVideo") || e.target.closest("[data-dl-audio]")) dlVideoFlow();
+    if (e.target.closest("#srtConfirmCancel")) closeConfirm();
+    if (e.target.closest("#srtConfirmOk")) {
+      const fn = confirmAction;
+      closeConfirm();
+      if (fn) fn();
+    }
+    if (e.target.closest("#editCancel")) closeEditModal();
+    if (e.target.closest("#editSave")) saveEditModal();
     if (e.target.closest("#exportDoc")) exportMarkdown();
     if (e.target.closest("#exportOutline")) exportOutlineMarkdown();
     if (e.target.closest("#exportSrt")) exportSrt();
@@ -797,6 +1456,35 @@
       el("accountCard").style.display = "none";
       renderAccount();
     }
+  });
+
+  document.addEventListener("mouseup", (e) => {
+    if (e.target.closest?.(".confirm-mask") || e.target.closest?.("#docSelEdit")) return;
+    const sel = window.getSelection();
+    const text = sel ? sel.toString().trim() : "";
+    const node = sel?.anchorNode;
+    const elNode = node?.nodeType === 1 ? node : node?.parentElement;
+    const docLine = elNode?.closest?.(".doc-line");
+    const bodyEl = elNode?.closest?.(".doc-body");
+    if (!text || !docLine || !bodyEl || docLine.dataset.docIdx === undefined || !docSegments) {
+      el("docSelEdit").style.display = "none";
+      docSel = null;
+      return;
+    }
+    docSel = { docIdx: Number(docLine.dataset.docIdx), text };
+    const rect = sel.getRangeAt(0).getBoundingClientRect();
+    const btn = el("docSelEdit");
+    btn.style.left = `${Math.max(8, Math.min(window.innerWidth - 90, rect.left))}px`;
+    btn.style.top = `${Math.max(8, Math.min(window.innerHeight - 32, rect.bottom + 6))}px`;
+    btn.style.display = "block";
+  });
+  el("docSelEdit").addEventListener("mousedown", (e) => e.preventDefault());
+  el("docSelEdit").addEventListener("click", (e) => {
+    e.stopPropagation();
+    locateDocSelection();
+  });
+  el("editMask").addEventListener("click", (e) => {
+    if (e.target === el("editMask")) closeEditModal();
   });
 
   el("modeBar").addEventListener("click", (e) => {
@@ -850,7 +1538,11 @@
 
   setInterval(async () => {
     const info = await send({ type: "GET_PAGE_INFO" });
-    if (!info?.ok) return;
+    if (!info?.ok) {
+      pageReady = false;
+      return;
+    }
+    if (!pageReady && lastInfo && lastInfo.bvid === info.bvid && lastInfo.cid === info.cid) pageReady = true;
     const key = `${info.bvid}:${info.cid}`;
     if (key !== lastKey) {
       lastKey = key;
@@ -873,6 +1565,34 @@
     }
     updateDocHighlight(st.currentTime);
   }, 800);
+
+  // ---------- 埋点计时与刷新 ----------
+  setInterval(() => {
+    if (document.visibilityState !== "visible" || !pageReady || !lastInfo) return;
+    if (!docSegments && !outlineNodes && !subs.length) return;
+    const key = `${lastInfo.bvid}:${lastInfo.cid}`;
+    if (!readChunk || readChunk.key !== key) {
+      flushReadingChunk();
+      readChunk = { key, bvid: lastInfo.bvid, cid: lastInfo.cid, seconds: 0, fromPublic: false };
+    }
+    readChunk.seconds += 1;
+    readChunk.fromPublic = !!(fromPublic.document || fromPublic.outline || fromPublic.subtitle);
+    if (readChunk.seconds >= READING_CHUNK_SEC) {
+      flushReadingChunk();
+      flushEvents();
+    }
+  }, 1000);
+  setInterval(flushEvents, EVENT_FLUSH_MS);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      flushReadingChunk();
+      flushEvents();
+    }
+  });
+  window.addEventListener("pagehide", () => {
+    flushReadingChunk();
+    flushEvents();
+  });
 
   // ---------- 初始化 ----------
   (async () => {

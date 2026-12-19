@@ -17,7 +17,7 @@
     const cleaned = [];
     for (const x of items) {
       const t = cleanText(x.text);
-      if (t) cleaned.push({ t: x.t, text: t });
+      if (t) cleaned.push({ ...x, text: t });
     }
     return cleaned;
   }
@@ -86,7 +86,7 @@
     return batches;
   }
 
-  // ---------- 提示词模板（prompts.js：SYSTEM_BASE / DOC_SYSTEM / OUTLINE_SYSTEM / LEGACY_OUTLINE_SYSTEM） ----------
+  // ---------- 提示词模板（prompts.js：SYSTEM_BASE / DOC_SYSTEM / OUTLINE_SYSTEM） ----------
 
   // JSON 解析失败（输出截断/格式损坏）时重试一次，提示压缩输出
   async function chatJson(system, user, extraHint) {
@@ -102,10 +102,29 @@
     return json;
   }
 
-  async function callDocLLM(videoTitle, courseTitle, items, hint) {
+  function rejectedHint(rejected) {
+    if (!rejected?.length) return "";
+    const lines = rejected
+      .map((r) => `- [${r.segmentId}] ${r.originalText || r.before || ""} → ${r.correctedText || r.after || ""}`)
+      .join("\n");
+    return `\n\n以下纠错曾被用户撤销，不得采用：\n${lines}`;
+  }
+
+  function glossaryHint(glossary) {
+    if (!glossary?.length) return "";
+    const lines = glossary
+      .map(
+        (g) =>
+          `- [${g.id || ""}] ${g.term}${g.aliases?.length ? `（${g.aliases.join("、")}）` : ""}${g.explanation ? `：${g.explanation}` : ""}`,
+      )
+      .join("\n");
+    return `\n\n本课程已确认术语（以其为准；若发现术语表有误，记入 unresolved_items，不得自行改写）：\n${lines}`;
+  }
+
+  async function callDocLLM(videoTitle, courseTitle, items, hint, rejected = [], glossary = []) {
     const json = await chatJson(
       P.DOC_SYSTEM,
-      `视频标题：${videoTitle}\n\n课程名称：${courseTitle || "（未知）"}\n\n字幕内容：\n${formatItems(items)}${hint ? "\n\n" + hint : ""}`,
+      `视频标题：${videoTitle}\n\n课程名称：${courseTitle || "（未知）"}\n\n字幕内容：\n${formatItems(items)}${glossaryHint(glossary)}${rejectedHint(rejected)}${hint ? "\n\n" + hint : ""}`,
     );
     if (!Array.isArray(json.paragraphs) || !json.paragraphs.length) throw new Error("LLM 输出格式异常");
     return json;
@@ -136,16 +155,18 @@
     return tail.length >= TAIL_COVER_THRESHOLD ? tail : [];
   }
 
-  async function generateDocument(videoTitle, items, courseTitle) {
+  async function generateDocument(videoTitle, items, courseTitle, options = {}) {
     const cleaned = cleanItems(items);
     if (!cleaned.length) throw new Error("无有效字幕内容");
     const index = buildSegmentIndex(cleaned);
+    const rejected = options.rejectedCorrections || [];
+    const glossary = options.glossary || [];
     const totalChars = index.reduce((s, x) => s + x.text.length, 0);
     const batches = totalChars <= MAX_CALL_CHARS ? [index] : groupBatches(chunk(index), MAX_CALL_CHARS, OVERLAP_CHARS);
     // 每批：LLM 生成 → 引用校验（失败重试一次）→ 尾部补全 → 收集
     const results = [];
     for (const batch of batches) {
-      let json = await callDocLLM(videoTitle, courseTitle, batch);
+      let json = await callDocLLM(videoTitle, courseTitle, batch, "", rejected, glossary);
       let v = validateParagraphs(json, index, false);
       if (!v.ok) {
         json = await callDocLLM(
@@ -153,6 +174,8 @@
           courseTitle,
           batch,
           `上一轮有 ${v.badCount} 个段落的 source_segment_ids 为空，请为每段关联真实存在的 segment_id 后重新输出完整 JSON`,
+          rejected,
+          glossary,
         );
         v = validateParagraphs(json, index, true);
       }
@@ -165,6 +188,8 @@
             courseTitle,
             tail,
             `上一轮文稿遗漏了该批末尾 ${tail.length} 条字幕（${tail[0].id}–${tail[tail.length - 1].id}），请只根据这些字幕生成对应的精读文稿段落，并输出完整 JSON`,
+            rejected,
+            glossary,
           );
           const tv = validateParagraphs(tailJson, index, true);
           if (tv.ok && tv.paragraphs.length) {
@@ -214,7 +239,7 @@
       }
       for (const c of r.json.corrections_applied || []) {
         if (c.confidence === "high" && c.source_segment_id && validSet.has(c.source_segment_id)) {
-          correctionsApplied.push({ ...c, source: "llm" });
+          correctionsApplied.push({ ...c, source: c.source === "glossary" ? "glossary" : "model" });
         } else if (c.original_text) {
           unresolved.push({
             source_segment_ids: c.source_segment_id && validSet.has(c.source_segment_id) ? [c.source_segment_id] : [],
@@ -236,12 +261,30 @@
       q.contains_external_content = q.contains_external_content || !!qr.contains_external_content;
     }
     q.all_paragraphs_have_source_ids = segments.every((s) => s.source_segment_ids.length);
+    const disciplineContext = [];
+    const seenTerms = new Set();
+    for (const r of results) {
+      for (const t of r.json.discipline_context || []) {
+        const term = String((t && t.term) || "").trim();
+        if (!term) continue;
+        const key = term.toLowerCase();
+        if (seenTerms.has(key)) continue;
+        seenTerms.add(key);
+        disciplineContext.push({
+          term,
+          aliases: Array.isArray(t.aliases) ? t.aliases.map(String).filter(Boolean) : [],
+          explanation: String(t.explanation || "").trim(),
+          evidence: Array.isArray(t.evidence) ? t.evidence.map(String) : t.evidence ? [String(t.evidence)] : [],
+        });
+      }
+    }
     return {
       segments,
       meta: {
         corrections_applied: correctionsApplied,
         unresolved_items: unresolved,
         quality_report: q,
+        discipline_context: disciplineContext,
         prompt_version: P.PROMPT_VERSION,
       },
     };
@@ -347,9 +390,9 @@
     };
   }
 
-  async function generateOutline(videoTitle, items, document, courseTitle) {
+  async function generateOutline(videoTitle, document, courseTitle) {
     const article = normalizeDocumentForOutline(document);
-    if (!article) return generateOutlineLegacy(videoTitle, items, courseTitle); // 无文稿时回退
+    if (!article) throw new Error("需先生成精读文稿");
     const totalChars = JSON.stringify(article).length;
     if (totalChars <= MAX_CALL_CHARS) {
       let json = await callOutlineLLM(videoTitle, courseTitle, article);
@@ -392,35 +435,123 @@
     return renumberOutline(merged.reduce(mergeOutlines));
   }
 
-  // ---------- 阶段 2 回退：无精读文稿时直接基于字幕生成（同溯源原则：程序反查时间） ----------
-  function normSource(s) {
-    return s === "AI提炼" || s === "AI推断" || s === "inferred" ? "inferred" : "explicit";
+  // ---------- 纠错落到字幕层：校验原文命中、生成 before/after 账本、支持撤销重建 ----------
+  function segmentIndexFromId(id) {
+    const m = /^s(\d+)$/.exec(id || "");
+    return m ? Number(m[1]) - 1 : -1;
   }
 
-  async function generateOutlineLegacy(videoTitle, items, courseTitle) {
-    const clean = items.map((x) => ({ ...x, text: cleanText(x.text) })).filter((x) => x.text);
-    if (!clean.length) throw new Error("无有效字幕内容");
-    const index = buildSegmentIndex(clean);
-    const json = await chatJson(
-      P.LEGACY_OUTLINE_SYSTEM,
-      `视频标题：${videoTitle}\n\n课程名称：${courseTitle || "（未知）"}\n\n字幕内容：\n${formatItems(index)}`,
-    );
-    if (!Array.isArray(json.nodes) || !json.nodes.length) throw new Error("LLM 输出格式异常");
-    const valid = new Set(index.map((x) => x.id));
-    return json.nodes
-      .map((n) => ({ ...n, source_segment_ids: (n.source_segment_ids || []).filter((id) => valid.has(id)) }))
-      .filter((n) => n.title && n.content && n.source_segment_ids.length)
-      .map((n) => {
-        const t = resolveTimeRange(n.source_segment_ids, index);
-        return {
-          title: n.title,
-          content: n.content,
-          source: normSource(n.source),
-          source_segment_ids: n.source_segment_ids,
-          time: t ? t.start : 0,
-          end: t ? t.end : 0,
-        };
+  // segment_id 基于清洗后字幕编号（跳过纯语气词行），返回在原始字幕数组中的下标
+  function segmentRawIndex(items, id) {
+    let n = 0;
+    for (let i = 0; i < items.length; i++) {
+      if (!cleanText(items[i].text)) continue;
+      n++;
+      if ("s" + String(n).padStart(4, "0") === id) return i;
+    }
+    return -1;
+  }
+
+  function segmentIdForRawIndex(items, rawIndex) {
+    if (rawIndex < 0 || rawIndex >= items.length) return null;
+    if (!cleanText(items[rawIndex].text)) return null;
+    let n = 0;
+    for (let i = 0; i <= rawIndex; i++) {
+      if (cleanText(items[i].text)) n++;
+    }
+    return "s" + String(n).padStart(4, "0");
+  }
+
+  function detectMissingIntervals(items, gapSec = 30) {
+    if (!Array.isArray(items) || items.length < 2) return [];
+    const gaps = [];
+    if (items[0].t >= gapSec) gaps.push({ start: 0, end: items[0].t, gap: Math.round(items[0].t) });
+    for (let i = 0; i + 1 < items.length; i++) {
+      const gap = items[i + 1].t - items[i].t;
+      if (gap >= gapSec) gaps.push({ start: items[i].t, end: items[i + 1].t, gap: Math.round(gap) });
+    }
+    return gaps.map((g, i) => ({ ...g, id: "g" + String(i + 1), status: "pending" }));
+  }
+
+  function matchedGlossary(entries, items) {
+    if (!Array.isArray(entries) || !entries.length || !Array.isArray(items)) return [];
+    const text = items
+      .map((x) => String(x.text || ""))
+      .join("\n")
+      .toLowerCase();
+    return entries.filter((e) => {
+      if (!e || e.status !== "confirmed") return false;
+      const terms = [e.term, ...(Array.isArray(e.aliases) ? e.aliases : [])].map((x) => String(x || "").toLowerCase());
+      return terms.some((t) => t && text.includes(t));
+    });
+  }
+
+  function applyModelCorrections(items, corrections = [], rejected = []) {
+    const next = items.map((x) => ({ ...x }));
+    const records = [];
+    const unresolved = [];
+    for (const c of corrections) {
+      const idx = segmentRawIndex(items, c.source_segment_id);
+      const line = idx >= 0 ? next[idx] : null;
+      const originalText = c.original_text || "";
+      const correctedText = c.corrected_text || "";
+      if (!line || !originalText || !correctedText || !line.text.includes(originalText)) {
+        if (originalText) {
+          unresolved.push({
+            source_segment_ids: c.source_segment_id && line ? [c.source_segment_id] : [],
+            original_text: originalText,
+            possible_interpretations: [],
+            confidence: "medium",
+            reason: "纠错原文未在字幕行中找到，保留原样待核实",
+          });
+        }
+        continue;
+      }
+      const rejectedHit = rejected.some(
+        (r) =>
+          r.segmentId === c.source_segment_id &&
+          (r.originalText || "") === originalText &&
+          (r.correctedText || "") === correctedText,
+      );
+      if (rejectedHit) continue;
+      const before = line.text;
+      const after = before.split(originalText).join(correctedText);
+      if (!after || after === before) continue;
+      line.text = after;
+      records.push({
+        segmentId: c.source_segment_id,
+        before,
+        after,
+        originalText,
+        correctedText,
+        kind: c.error_type || "other",
+        origin: c.source === "glossary" ? "glossary" : "model",
+        status: "applied",
+        confidence: c.confidence || "high",
+        reason: c.reason || "",
+        glossaryId: c.glossary_id || null,
+        time: line.t,
+        createdAt: c.createdAt || Date.now(),
       });
+    }
+    return { items: next, records, unresolved };
+  }
+
+  function rebuildSegmentText(baseText, records = []) {
+    let text = baseText;
+    for (const r of records) {
+      if (r.status === "rejected") continue;
+      if (r.origin === "user") {
+        text = r.after;
+        continue;
+      }
+      if (r.originalText && r.correctedText && text.includes(r.originalText)) {
+        text = text.split(r.originalText).join(r.correctedText);
+      } else {
+        text = r.after;
+      }
+    }
+    return text;
   }
 
   // ---------- SRT/VTT 字幕解析（无平台字幕时上传兜底） ----------
@@ -457,5 +588,12 @@
     resolveTimeRange,
     generateDocument,
     generateOutline,
+    segmentIndexFromId,
+    segmentRawIndex,
+    segmentIdForRawIndex,
+    detectMissingIntervals,
+    matchedGlossary,
+    applyModelCorrections,
+    rebuildSegmentText,
   };
 })();

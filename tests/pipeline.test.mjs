@@ -119,13 +119,6 @@ const outlineFixture = (user, retry) => {
     quality_report: { invented_structure: false, unresolved_items: [] },
   });
 };
-const legacyFixture = (user) => {
-  const ids = idsFrom(user);
-  return JSON.stringify({
-    nodes: [{ title: "旧版节点", content: "旧内容", source: "AI推断", source_segment_ids: ids.slice(0, 2) }],
-  });
-};
-
 win.kebanLLM.chat = REAL
   ? async (system, user) => {
       const resp = await fetch("https://api.deepseek.com/chat/completions", {
@@ -148,7 +141,6 @@ win.kebanLLM.chat = REAL
       const retry = user.includes("重新输出完整 JSON") || user.includes("无效 paragraph_id");
       if (system.includes("任务：生成精读文稿")) return docFixture(user, retry);
       if (system.includes("任务：生成核心纲要")) return outlineFixture(user, retry);
-      if (system.includes("课程结构分析引擎")) return legacyFixture(user);
       throw new Error("stub: 未知任务");
     };
 
@@ -193,8 +185,8 @@ test("精读文稿生成（单次调用）", async () => {
     assert.ok(Number.isFinite(s.start) && Number.isFinite(s.end) && s.end >= s.start, "start/end 为程序反查数字");
   }
   assert.ok(
-    doc.meta.corrections_applied.every((c) => c.confidence === "high" && c.source === "llm"),
-    "corrections 全 high 且 source=llm",
+    doc.meta.corrections_applied.every((c) => c.confidence === "high" && c.source === "model"),
+    "corrections 全 high 且 source=model",
   );
   stubOnly(doc.meta.corrections_applied.length >= 1, "corrections ≥ 1（llm high）");
   stubOnly(
@@ -291,7 +283,7 @@ test("长视频分块（多批次调用 + 拼接）", async () => {
 
 test("核心纲要（基于精读文稿，新结构）", async () => {
   const doc = await P.generateDocument("测试视频", items, COURSE);
-  const outline = await P.generateOutline("测试视频", items, doc.segments, COURSE);
+  const outline = await P.generateOutline("测试视频", doc.segments, COURSE);
   assert.ok(outline.one_sentence_summary, "one_sentence_summary 非空");
   assert.ok(
     outline.core_questions.every((q) => /^q\d{3}$/.test(q.question_id)),
@@ -323,22 +315,102 @@ test("核心纲要（基于精读文稿，新结构）", async () => {
 });
 
 test("长文稿分块（核心纲要合并）", async () => {
-  const outline = await P.generateOutline("测试", bigItems, bigArticle, "测试课程");
+  const outline = await P.generateOutline("测试", bigArticle, "测试课程");
   assert.ok(Array.isArray(outline.argument_structure.nodes), "分块纲要结构完整");
   stubOnly(outline.argument_structure.nodes.length >= 2, "分块纲要节点合并 ≥ 2"); // 真实模式占位输入模型可能合法拒绝
   stubOnly(outline.core_questions.length >= 1, "分块核心问题保留");
 });
 
-test("无文稿回退（节点数组 + 程序反查时间）", async () => {
-  const legacy = await P.generateOutline("测试视频", items, null, COURSE);
-  assert.ok(Array.isArray(legacy) && legacy.length > 0, "回退输出节点数组");
-  stubOnly(legacy[0].title === "旧版节点", "回退节点标题保留");
-  assert.ok(
-    legacy.every((n) => n.title && n.content && (n.source === "explicit" || n.source === "inferred")),
-    "回退节点 source 二态",
+test("无文稿时不再生成纲要", async () => {
+  await assert.rejects(() => P.generateOutline("测试视频", null, COURSE), /需先生成精读文稿/);
+});
+
+test("模型纠错落到字幕层（命中校验 / 账本 / 未命中转存疑）", () => {
+  const src = [
+    { t: 0, text: "黑格尔法哲学批判" },
+    { t: 5, text: "莱茵豹上发表" },
+    { t: 10, text: "第三个词不存在" },
+  ];
+  const corrections = [
+    {
+      source_segment_id: "s0002",
+      original_text: "莱茵豹",
+      corrected_text: "莱茵报",
+      error_type: "proper_noun",
+      confidence: "high",
+      reason: "上下文",
+      source: "model",
+    },
+    {
+      source_segment_id: "s0003",
+      original_text: "不存在的原词",
+      corrected_text: "新词",
+      error_type: "asr_error",
+      confidence: "high",
+      reason: "测试",
+      source: "model",
+    },
+  ];
+  const applied = P.applyModelCorrections(src, corrections, []);
+  assert.equal(applied.items[1].text, "莱茵报上发表");
+  assert.equal(src[1].text, "莱茵豹上发表", "不修改原数组");
+  assert.equal(applied.records.length, 1);
+  assert.equal(applied.records[0].segmentId, "s0002");
+  assert.equal(applied.records[0].before, "莱茵豹上发表");
+  assert.equal(applied.records[0].after, "莱茵报上发表");
+  assert.equal(applied.records[0].origin, "model");
+  assert.equal(applied.unresolved.length, 1, "原文未命中转存疑");
+  assert.equal(applied.unresolved[0].original_text, "不存在的原词");
+});
+
+test("segment_id 按清洗后编号映射回原始字幕行（跳过纯语气词行）", () => {
+  const raw = [
+    { t: 0, text: "那么" },
+    { t: 5, text: "莱茵豹上发表" },
+  ];
+  assert.equal(P.segmentRawIndex(raw, "s0001"), 1);
+  const applied = P.applyModelCorrections(
+    raw,
+    [{ source_segment_id: "s0001", original_text: "莱茵豹", corrected_text: "莱茵报", source: "model" }],
+    [],
   );
-  assert.ok(
-    legacy.every((n) => Number.isFinite(n.time) && Number.isFinite(n.end) && n.time >= 0),
-    "回退时间由程序反查",
+  assert.equal(applied.items[0].text, "那么");
+  assert.equal(applied.items[1].text, "莱茵报上发表");
+  assert.equal(applied.records[0].time, 5);
+});
+
+test("漏句疑似区间与术语表匹配", () => {
+  const items = [
+    { t: 0, text: "第一节" },
+    { t: 5, text: "莱茵报上发表" },
+    { t: 50, text: "下一段" },
+  ];
+  const gaps = P.detectMissingIntervals(items, 30);
+  assert.equal(gaps.length, 1);
+  assert.equal(gaps[0].start, 5);
+  assert.equal(gaps[0].end, 50);
+  assert.equal(gaps[0].status, "pending");
+  assert.equal(P.segmentIdForRawIndex(items, 1), "s0002");
+
+  const glossary = [
+    { id: "g1", term: "莱茵报", aliases: ["莱茵豹"], status: "confirmed", source: "course_public" },
+    { id: "g2", term: "黑格尔", status: "suggested", source: "model" },
+  ];
+  const matched = P.matchedGlossary(glossary, items);
+  assert.deepEqual(
+    matched.map((x) => x.id),
+    ["g1"],
   );
+});
+
+test("纠错撤销后按账本重建字幕行", () => {
+  const records = [
+    { segmentId: "s0002", before: "莱茵豹上发表", after: "莱茵报上发表", originalText: "莱茵豹", correctedText: "莱茵报", origin: "model", status: "applied" },
+    { segmentId: "s0002", before: "莱茵报上发表", after: "莱茵报上刊登", originalText: "发表", correctedText: "刊登", origin: "model", status: "applied" },
+  ];
+  assert.equal(P.rebuildSegmentText(records[0].before, records), "莱茵报上刊登");
+  const rejected = [{ ...records[0], status: "rejected" }, records[1]];
+  assert.equal(P.rebuildSegmentText(rejected[0].before, rejected), "莱茵豹上刊登");
+  const rejectedBoth = rejected.map((r) => ({ ...r, status: "rejected" }));
+  assert.equal(P.rebuildSegmentText(rejectedBoth[0].before, rejectedBoth), "莱茵豹上发表");
 });

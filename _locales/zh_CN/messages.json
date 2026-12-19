@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "课伴",
+    "description": "扩展名称 / Extension name"
+  },
+  "extDescription": {
+    "message": "AI 听课助手：原始字幕、精读文稿、核心纲要三层次辅助 B 站视频课程学习",
+    "description": "扩展描述 / Extension description"
+  }
+}

@@ -1,12 +1,12 @@
-// 课伴本地数据层（IndexedDB，ADR 0005 MVP 简化：字幕/文稿/纲要三个核心 store + 版本链）
+// 课伴本地数据层（IndexedDB，ADR 0011：当前态 + 纠错账本）
 // 运行于 content script（页面 origin），sidepanel 通过消息访问
 (() => {
   const DB_NAME = "keban";
-  const DB_VERSION = 2; // v2: 新增 video_analysis store（升级触发 onupgradeneeded 创建缺失 store）
+  const DB_VERSION = 4; // v4: glossaries 术语表 store
   const STORES = {
-    subtitles: "subtitles", // { videoKey, version, source, items, createdAt, isLatest }
-    video_documents: "video_documents", // { videoKey, version, segments, meta(corrections/unresolved/quality), createdAt, isLatest }
-    video_analysis: "video_analysis", // { videoKey, version, nodes(核心纲要结构), createdAt, isLatest }
+    subtitles: "subtitles",
+    video_documents: "video_documents",
+    video_analysis: "video_analysis",
   };
 
   let dbPromise = null;
@@ -22,6 +22,13 @@
             st.createIndex("latest", ["entityKey", "isLatest"]);
           }
         }
+        if (!db.objectStoreNames.contains("corrections")) {
+          const st = db.createObjectStore("corrections", { keyPath: "id", autoIncrement: true });
+          st.createIndex("videoKey", "videoKey");
+        }
+        if (!db.objectStoreNames.contains("glossaries")) {
+          db.createObjectStore("glossaries", { keyPath: "courseKey" });
+        }
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -29,68 +36,323 @@
     return dbPromise;
   }
 
-  // 写入新版本：把同 entityKey 的旧 isLatest 置 0，新行 isLatest=1
-  async function saveNewVersion(store, entityKey, data) {
-    const db = await open();
-    const t = db.transaction(store, "readwrite");
-    const st = t.objectStore(store);
+  function txDone(t) {
+    return new Promise((resolve, reject) => {
+      t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error || new Error("transaction aborted"));
+    });
+  }
+
+  function reqResult(req) {
+    return new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  function notify(videoKey) {
+    window.dispatchEvent(new CustomEvent("keban:saved", { detail: videoKey }));
+  }
+
+  function queueLatestPut(st, entityKey, data) {
     const idx = st.index("latest");
-    return new Promise((resolve, reject) => {
-      const req = idx.openCursor(IDBKeyRange.only([entityKey, 1]));
-      req.onsuccess = () => {
-        const cur = req.result;
-        if (cur) {
-          cur.update({ ...cur.value, isLatest: 0 });
-          cur.continue();
-        } else {
-          st.put({ ...data, entityKey, isLatest: 1 }).onsuccess = () => {
-            t.oncomplete = () => {
-              resolve();
-              // 云端私人拉回的记录不触发自动同步（内容本来就来自云端）
-              if (!data.fromCloud) window.dispatchEvent(new CustomEvent("keban:saved", { detail: entityKey }));
-            };
-            t.onerror = () => reject(t.error);
-          };
-        }
-      };
-      req.onerror = () => reject(req.error);
-    });
+    const req = idx.get(IDBKeyRange.only([entityKey, 1]));
+    req.onsuccess = () => {
+      const cur = req.result;
+      const base = cur ? { ...cur } : { createdAt: Date.now() };
+      const row = { ...base, ...data, entityKey, isLatest: 1, updatedAt: Date.now() };
+      if (cur) row.id = cur.id;
+      st.put(row);
+    };
   }
 
-  async function getLatest(store, entityKey) {
-    const db = await open();
-    const t = db.transaction(store, "readonly");
-    const idx = t.objectStore(store).index("latest");
-    return new Promise((resolve, reject) => {
-      const req = idx.get(IDBKeyRange.only([entityKey, 1]));
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => reject(req.error);
-    });
-  }
-
-  // 依赖传播（ADR 0005）：某集字幕更新后，依赖它的文稿/纲要置 stale
-  async function markStale(store, entityKey) {
-    const db = await open();
-    const t = db.transaction(store, "readwrite");
-    const st = t.objectStore(store);
+  function queueMarkStale(st, entityKey) {
     const idx = st.index("latest");
-    return new Promise((resolve, reject) => {
-      const req = idx.openCursor(IDBKeyRange.only([entityKey, 1]));
-      req.onsuccess = () => {
-        const cur = req.result;
-        if (cur) {
-          cur.update({ ...cur.value, status: "stale" });
-          cur.continue();
-        } else {
-          t.oncomplete = () => resolve();
-          t.onerror = () => reject(t.error);
-        }
-      };
-      req.onerror = () => reject(req.error);
-    });
+    const req = idx.get(IDBKeyRange.only([entityKey, 1]));
+    req.onsuccess = () => {
+      const cur = req.result;
+      if (cur) st.put({ ...cur, status: "stale", updatedAt: Date.now() });
+    };
   }
 
-  // 列出全部视频的最新版本内容，按 videoKey 聚合（全量同步用）
+  async function getSubtitle(videoKey) {
+    const db = await open();
+    const t = db.transaction(STORES.subtitles, "readonly");
+    return (
+      (await reqResult(
+        t
+          .objectStore(STORES.subtitles)
+          .index("latest")
+          .get(IDBKeyRange.only([videoKey, 1])),
+      )) || null
+    );
+  }
+
+  async function getDocument(videoKey) {
+    const db = await open();
+    const t = db.transaction(STORES.video_documents, "readonly");
+    return (
+      (await reqResult(
+        t
+          .objectStore(STORES.video_documents)
+          .index("latest")
+          .get(IDBKeyRange.only([videoKey, 1])),
+      )) || null
+    );
+  }
+
+  async function getAnalysis(videoKey) {
+    const db = await open();
+    const t = db.transaction(STORES.video_analysis, "readonly");
+    return (
+      (await reqResult(
+        t
+          .objectStore(STORES.video_analysis)
+          .index("latest")
+          .get(IDBKeyRange.only([videoKey, 1])),
+      )) || null
+    );
+  }
+
+  async function saveSubtitle(
+    videoKey,
+    source,
+    items,
+    fromPublic = false,
+    title = null,
+    fromCloud = false,
+    extra = {},
+  ) {
+    const db = await open();
+    const t = db.transaction(STORES.subtitles, "readwrite");
+    queueLatestPut(t.objectStore(STORES.subtitles), videoKey, {
+      version: extra.version || Date.now(),
+      source,
+      items,
+      fromPublic,
+      title,
+      fromCloud,
+      ...extra,
+    });
+    await txDone(t);
+    if (!fromCloud) notify(videoKey);
+  }
+
+  async function saveDocument(videoKey, segments, meta, fromPublic = false, title = null, fromCloud = false) {
+    const db = await open();
+    const t = db.transaction(STORES.video_documents, "readwrite");
+    queueLatestPut(t.objectStore(STORES.video_documents), videoKey, {
+      version: Date.now(),
+      segments,
+      meta: meta || {},
+      fromPublic,
+      title,
+      fromCloud,
+      status: "ready",
+    });
+    await txDone(t);
+    if (!fromCloud) notify(videoKey);
+  }
+
+  async function saveAnalysis(videoKey, structure, fromPublic = false, title = null, fromCloud = false, meta = null) {
+    const db = await open();
+    const t = db.transaction(STORES.video_analysis, "readwrite");
+    queueLatestPut(t.objectStore(STORES.video_analysis), videoKey, {
+      version: Date.now(),
+      nodes: structure,
+      meta: meta || {},
+      fromPublic,
+      title,
+      fromCloud,
+      status: "ready",
+    });
+    await txDone(t);
+    if (!fromCloud) notify(videoKey);
+  }
+
+  async function updateDocumentMeta(videoKey, meta) {
+    const db = await open();
+    const t = db.transaction(STORES.video_documents, "readwrite");
+    queueLatestPut(t.objectStore(STORES.video_documents), videoKey, { meta: meta || {} });
+    await txDone(t);
+    notify(videoKey);
+  }
+
+  async function updateDocument(videoKey, patch) {
+    const db = await open();
+    const t = db.transaction(STORES.video_documents, "readwrite");
+    queueLatestPut(t.objectStore(STORES.video_documents), videoKey, patch);
+    await txDone(t);
+    notify(videoKey);
+  }
+
+  async function updateSubtitleMeta(videoKey, patch) {
+    const db = await open();
+    const t = db.transaction(STORES.subtitles, "readwrite");
+    queueLatestPut(t.objectStore(STORES.subtitles), videoKey, patch);
+    await txDone(t);
+  }
+
+  async function updateOutline(videoKey, patch) {
+    const db = await open();
+    const t = db.transaction(STORES.video_analysis, "readwrite");
+    queueLatestPut(t.objectStore(STORES.video_analysis), videoKey, patch);
+    await txDone(t);
+    notify(videoKey);
+  }
+
+  async function saveUserEdit(videoKey, correction, superseded = [], subtitle) {
+    const db = await open();
+    const names = ["corrections", STORES.subtitles, STORES.video_documents, STORES.video_analysis];
+    const t = db.transaction(names, "readwrite");
+    const corrStore = t.objectStore("corrections");
+    for (const r of superseded) corrStore.put(r);
+    corrStore.add({ ...correction, videoKey });
+    queueLatestPut(t.objectStore(STORES.subtitles), videoKey, {
+      version: Date.now(),
+      source: subtitle.source,
+      items: subtitle.items,
+      fromPublic: !!subtitle.fromPublic,
+      title: subtitle.title || null,
+      fromCloud: false,
+    });
+    queueMarkStale(t.objectStore(STORES.video_documents), videoKey);
+    queueMarkStale(t.objectStore(STORES.video_analysis), videoKey);
+    await txDone(t);
+    notify(videoKey);
+  }
+
+  async function getGlossary(courseKey) {
+    const db = await open();
+    const t = db.transaction("glossaries", "readonly");
+    return (await reqResult(t.objectStore("glossaries").get(courseKey))) || null;
+  }
+
+  async function saveGlossary(courseKey, entries) {
+    const db = await open();
+    const t = db.transaction("glossaries", "readwrite");
+    t.objectStore("glossaries").put({ courseKey, entries, updatedAt: Date.now() });
+    await txDone(t);
+  }
+
+  async function saveGeneration(videoKey, { subtitle, document, outline, corrections = [] }) {
+    const db = await open();
+    const names = [STORES.subtitles, STORES.video_documents, STORES.video_analysis, "corrections"];
+    const t = db.transaction(names, "readwrite");
+    const now = Date.now();
+    queueLatestPut(t.objectStore(STORES.subtitles), videoKey, {
+      version: subtitle.version || now,
+      source: subtitle.source,
+      items: subtitle.items,
+      fromPublic: !!subtitle.fromPublic,
+      title: subtitle.title || null,
+      fromCloud: false,
+    });
+    queueLatestPut(t.objectStore(STORES.video_documents), videoKey, {
+      version: now,
+      segments: document.segments,
+      meta: document.meta || {},
+      fromPublic: false,
+      title: document.title || subtitle.title || null,
+      fromCloud: false,
+      status: "ready",
+    });
+    queueLatestPut(t.objectStore(STORES.video_analysis), videoKey, {
+      version: now,
+      nodes: outline.nodes,
+      meta: outline.meta || {},
+      fromPublic: false,
+      title: outline.title || subtitle.title || null,
+      fromCloud: false,
+      status: "ready",
+    });
+    const corrStore = t.objectStore("corrections");
+    for (const c of corrections) corrStore.add({ ...c, videoKey, createdAt: c.createdAt || now });
+    await txDone(t);
+    notify(videoKey);
+  }
+
+  async function listCorrections(videoKey) {
+    const db = await open();
+    const t = db.transaction("corrections", "readonly");
+    const rows = await reqResult(t.objectStore("corrections").index("videoKey").getAll(IDBKeyRange.only(videoKey)));
+    return rows.sort((a, b) => a.id - b.id);
+  }
+
+  async function getCorrection(id) {
+    const db = await open();
+    const t = db.transaction("corrections", "readonly");
+    return (await reqResult(t.objectStore("corrections").get(Number(id)))) || null;
+  }
+
+  async function updateCorrection(id, patch) {
+    const db = await open();
+    const t = db.transaction("corrections", "readwrite");
+    const st = t.objectStore("corrections");
+    const req = st.get(Number(id));
+    let next = null;
+    req.onsuccess = () => {
+      const cur = req.result;
+      if (!cur) return;
+      next = { ...cur, ...patch, updatedAt: Date.now() };
+      st.put(next);
+    };
+    await txDone(t);
+    return next;
+  }
+
+  async function rejectCorrection(videoKey, correctionId, subtitle) {
+    const db = await open();
+    const names = ["corrections", STORES.subtitles, STORES.video_documents, STORES.video_analysis];
+    const t = db.transaction(names, "readwrite");
+    const corrStore = t.objectStore("corrections");
+    const req = corrStore.get(Number(correctionId));
+    let result = null;
+    req.onsuccess = () => {
+      const cur = req.result;
+      if (!cur) return;
+      result = { ...cur, status: "rejected", updatedAt: Date.now() };
+      corrStore.put(result);
+      queueLatestPut(t.objectStore(STORES.subtitles), videoKey, {
+        version: Date.now(),
+        source: subtitle.source,
+        items: subtitle.items,
+        fromPublic: !!subtitle.fromPublic,
+        title: subtitle.title || null,
+        fromCloud: false,
+      });
+      queueMarkStale(t.objectStore(STORES.video_documents), videoKey);
+      queueMarkStale(t.objectStore(STORES.video_analysis), videoKey);
+    };
+    await txDone(t);
+    if (result) notify(videoKey);
+    return result;
+  }
+
+  async function clearCorrections(videoKey) {
+    const db = await open();
+    const t = db.transaction("corrections", "readwrite");
+    const idx = t.objectStore("corrections").index("videoKey");
+    const req = idx.openCursor(IDBKeyRange.only(videoKey));
+    req.onsuccess = () => {
+      const cur = req.result;
+      if (cur) {
+        cur.delete();
+        cur.continue();
+      }
+    };
+    await txDone(t);
+  }
+
+  async function markStaleStores(videoKey, storeNames) {
+    const db = await open();
+    const t = db.transaction(storeNames, "readwrite");
+    for (const name of storeNames) queueMarkStale(t.objectStore(name), videoKey);
+    await txDone(t);
+  }
+
+  // 列出全部视频的最新内容，按 videoKey 聚合（全量同步用）
   async function listLatest() {
     const db = await open();
     const out = {};
@@ -100,12 +362,9 @@
       [STORES.video_analysis, "outline"],
     ]) {
       const t = db.transaction(store, "readonly");
-      const rows = await new Promise((resolve, reject) => {
-        const req = t.objectStore(store).getAll();
-        req.onsuccess = () => resolve(req.result.filter((r) => r.isLatest === 1));
-        req.onerror = () => reject(req.error);
-      });
+      const rows = await reqResult(t.objectStore(store).getAll());
       for (const r of rows) {
+        if (r.isLatest !== 1) continue;
         if (!out[r.videoKey]) out[r.videoKey] = {};
         out[r.videoKey][field] = r;
       }
@@ -113,62 +372,50 @@
     return out;
   }
 
-  // 历史记录补标题：三个 store 里最新版本缺 title 时回填
+  // 历史记录补标题：三个 store 里当前记录缺 title 时回填
   async function backfillTitle(videoKey, title) {
     if (!title) return;
     const db = await open();
     for (const store of Object.values(STORES)) {
-      const rec = await getLatest(store, videoKey);
+      const r = db.transaction(store, "readonly");
+      const rec = await reqResult(
+        r
+          .objectStore(store)
+          .index("latest")
+          .get(IDBKeyRange.only([videoKey, 1])),
+      );
       if (!rec || rec.title) continue;
       const t = db.transaction(store, "readwrite");
-      t.objectStore(store).put({ ...rec, title });
-      await new Promise((resolve, reject) => {
-        t.oncomplete = resolve;
-        t.onerror = () => reject(t.error);
-      });
+      t.objectStore(store).put({ ...rec, title, updatedAt: Date.now() });
+      await txDone(t);
     }
   }
 
   const api = {
-    saveSubtitle: (videoKey, source, items, fromPublic = false, title = null, fromCloud = false) =>
-      saveNewVersion(STORES.subtitles, videoKey, {
-        videoKey,
-        version: Date.now(),
-        source,
-        items,
-        fromPublic,
-        title,
-        fromCloud,
-        createdAt: Date.now(),
-      }),
-    getSubtitle: (videoKey) => getLatest(STORES.subtitles, videoKey),
-    saveDocument: (videoKey, segments, meta, fromPublic = false, title = null, fromCloud = false) =>
-      saveNewVersion(STORES.video_documents, videoKey, {
-        videoKey,
-        version: Date.now(),
-        segments,
-        meta: meta || {},
-        fromPublic,
-        title,
-        fromCloud,
-        createdAt: Date.now(),
-      }),
-    getDocument: (videoKey) => getLatest(STORES.video_documents, videoKey),
-    saveAnalysis: (videoKey, structure, fromPublic = false, title = null, fromCloud = false) =>
-      saveNewVersion(STORES.video_analysis, videoKey, {
-        videoKey,
-        version: Date.now(),
-        nodes: structure,
-        fromPublic,
-        title,
-        fromCloud,
-        createdAt: Date.now(),
-      }),
-    getAnalysis: (videoKey) => getLatest(STORES.video_analysis, videoKey),
+    saveSubtitle,
+    getSubtitle,
+    saveDocument,
+    getDocument,
+    updateDocumentMeta,
+    updateDocument,
+    updateSubtitleMeta,
+    updateOutline,
+    saveUserEdit,
+    getGlossary,
+    saveGlossary,
+    saveAnalysis,
+    getAnalysis,
+    saveGeneration,
+    listCorrections,
+    getCorrection,
+    updateCorrection,
+    rejectCorrection,
+    clearCorrections,
     listLatest,
     backfillTitle,
-    markDocumentStale: (videoKey) => markStale(STORES.video_documents, videoKey),
-    markAnalysisStale: (videoKey) => markStale(STORES.video_analysis, videoKey),
+    markDocumentStale: (videoKey) => markStaleStores(videoKey, [STORES.video_documents]),
+    markAnalysisStale: (videoKey) => markStaleStores(videoKey, [STORES.video_analysis]),
+    markContentStale: (videoKey) => markStaleStores(videoKey, [STORES.video_documents, STORES.video_analysis]),
   };
 
   window.kebanDB = api;

@@ -4,6 +4,35 @@ chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => 
 
 // ---------- 云端 API 代理（ADR 0007：JWT 存 chrome.storage.local，background 统一转发） ----------
 const KEBAN_API_BASE_DEFAULT = "https://keban.51rumen.com"; // 生产；本地联调可在 storage.local 设 kebanApiBase=http://localhost:8001
+
+// 首次安装：生成匿名标识并上报 install 事件（72 小时激活率的分母）
+chrome.runtime.onInstalled.addListener(async (details) => {
+  if (details.reason !== "install") return;
+  try {
+    const cfg = await chrome.storage.local.get(["kebanApiBase", "keban_anon_id"]);
+    let anonId = cfg.keban_anon_id;
+    if (!anonId) {
+      anonId = crypto.randomUUID();
+      await chrome.storage.local.set({ keban_anon_id: anonId });
+    }
+    const base = (cfg.kebanApiBase || KEBAN_API_BASE_DEFAULT).replace(/\/$/, "");
+    await fetch(base + "/api/v1/keban/events", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        anonymous_id: anonId,
+        events: [
+          {
+            event_type: "install",
+            payload: { version: chrome.runtime.getManifest().version },
+          },
+        ],
+      }),
+    });
+  } catch {
+    /* 埋点失败不影响安装 */
+  }
+});
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === "KEBAN_API") {
     (async () => {
@@ -42,10 +71,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case "SEEK_TO":
       case "GET_SUBTITLES":
       case "GET_DOCUMENT":
-      case "GENERATE_DOCUMENT":
+      case "GENERATE_CONTENT":
       case "GET_OUTLINE":
-      case "GENERATE_OUTLINE":
       case "UPLOAD_SUBTITLE":
+      case "CONFIRM_CORRECTION":
+      case "REJECT_CORRECTION":
+      case "DISMISS_UNRESOLVED":
+      case "EDIT_SUBTITLE_LINE":
+      case "FIND_SUBTITLE_LINES":
+      case "EDIT_DOC_TITLE":
+      case "SAVE_OUTLINE":
+      case "GET_GLOSSARY":
+      case "CONFIRM_GLOSSARY_TERM":
+      case "DELETE_GLOSSARY_TERM":
+      case "SAVE_GLOSSARY_TERM":
+      case "UPDATE_SUBTITLE_SUSPECT":
       case "DOWNLOAD_VIDEO": {
         const tab = await chrome.tabs.query({ active: true, currentWindow: true });
         if (!tab[0]?.id) return sendResponse({ ok: false, error: "没有可用的标签页" });

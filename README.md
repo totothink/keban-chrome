@@ -2,6 +2,8 @@
 
 B 站高校公开课学习辅助：原始字幕 → **精读文稿**（整理后的授课讲稿）→ **核心纲要**（论证结构知识骨架）。字幕、文稿、纲要默认保存在本地，LLM 调用为 BYOK（自带 LLM API key，OpenAI 兼容接口，默认 deepseek-flash）；可选登录云端同步，本地缺失时按「本地 → 云端私人 → 云端公开 → B 站字幕」获取。
 
+> 内容纠错方案（`adr/0011-content-correction.md`）阶段 0–6 已于 2026-12-19 实施：文稿+纲要同组生成、删除 legacy 纲要；字幕纠错账本与存疑清单；字幕行内改字与文稿选中定位；平台字幕漏句初筛；个人/公共术语表；文稿段落标题编辑；个人核心纲要编辑。纠错账本目前仅本地 IndexedDB 存储。
+
 ![课伴侧边栏：B 站课程页右侧展示精读文稿](docs/images/sidepanel-example.jpg)
 
 ## 下载安装（推荐）
@@ -63,7 +65,7 @@ LLM 调用为 BYOK（自带 Key，OpenAI 兼容接口），Key **仅保存在本
 ```
 extension/
   manifest.json      MV3 清单（content_scripts 加载顺序即依赖顺序）
-  db.js              IndexedDB 数据层（字幕/文稿/纲要，写时复制版本链）
+  db.js              IndexedDB 数据层（当前字幕/文稿/纲要 + correction 纠错账本）
   llm.js             LLM 调用（OpenAI 兼容、BYOK）+ JSON 提取五级兜底
   prompts.js         提示词模板（修改提示词只动这里，勿改 pipeline.js）
   pipeline.js        内容管线（清洗 → 精读文稿 → 核心纲要，程序侧控制）
@@ -92,18 +94,23 @@ npm run pack       # 打包发布 zip 到 dist/（含 SHA256）
 
 - **溯源链**：字幕行预编号（s0001..）→ 精读文稿段落（paragraph_id + source_segment_ids）→ 核心纲要节点（paragraph_ids）；程序校验所有引用真实存在，非法引用丢弃并重试
 - **时间戳程序反查**：模型不输出时间，start/end 由程序按 id 从字幕索引计算（防幻觉）
-- **纠错分层**：LLM 按课程名 + 字幕上下文推断（课程无关、零维护）；high 采纳进文稿并记录 `corrections_applied`，medium/low 保留原样进 `unresolved_items`
+- **纠错落字幕层**：LLM 按课程名 + 字幕上下文推断纠错；high 置信度纠错校验原文命中后应用到当前字幕行，并写入 `corrections` 纠错账本（before/after、origin、status）；medium/low 保留原样进 `unresolved_items` 存疑清单；用户可确认/撤销，撤销后文稿/纲要标记待更新；用户字幕行内改字为 `origin=user`
+- **术语表**：服务端课程公共术语表首次打开课程时作为默认种子；个人课程术语表本地 IndexedDB 保存（登录同步私有云）；模型新词 `suggested`，用户确认后 `confirmed` 才强约束注入；注入时只匹配当前视频字幕命中的条目
+- **漏句初筛**：拉取平台字幕时检测时间戳间隙（≥30s）疑似区间，用户听片段确认；`suspect` 不阻断生成，跳过生成标记基于未确认字幕；确认漏句引导下载音频/外部转写/整份上传替换
+- **同组生成**：一次生成连续调用文稿、纲要，两者都成功才原子保存替换当前内容；失败保留当前内容
 - **长内容分块**：输入超 9000 字符分块多次调用（块间重叠），结果程序拼接合并
 - **JSON 容错**：`llm.js` 的 `extractJson` 依次尝试——多结束位置、格式瑕疵修复（尾逗号/缺冒号/未引号键）、括号栈补全截断；失败时带上下文重试一次
 
 ## 数据模型
 
-IndexedDB `keban` 库三个 store（按 `entityKey` 版本链，`isLatest` 标记最新）：
+IndexedDB `keban` 库（当前态，不保留历史版本）：
 
 | store             | 内容     | 结构                                                                                                                                                      |
 | ----------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `subtitles`       | 字幕     | `{items:[{t,text}], source}`                                                                                                                              |
-| `video_documents` | 精读文稿 | `{segments:[{paragraph_id,title,content,source_segment_ids,start,end}], meta:{corrections_applied,unresolved_items,quality_report,prompt_version,model}}` |
-| `video_analysis`  | 核心纲要 | `{nodes:{one_sentence_summary,course_position,core_questions,argument_structure,key_concepts,key_judgments,misunderstanding_points,quality_report}}`      |
+| `subtitles`       | 字幕     | `{items:[{t,text}], source, version}`                                                                                                                     |
+| `video_documents` | 精读文稿 | `{segments:[{paragraph_id,title,content,source_segment_ids,start,end}], meta:{corrections_applied,unresolved_items,quality_report,prompt_version,model,subtitle_revision}, status}` |
+| `video_analysis`  | 核心纲要 | `{nodes:{one_sentence_summary,course_position,core_questions,argument_structure,key_concepts,key_judgments,misunderstanding_points,quality_report}, meta:{subtitle_revision,prompt_version,model,manually_edited}, status}` |
+| `corrections`     | 纠错账本 | `{videoKey, segmentId, before, after, originalText, correctedText, kind, origin, status(applied/confirmed/rejected), reason, time, createdAt}`                  |
+| `glossaries`      | 个人课程术语表 | `{courseKey, entries:[{id, term, aliases, explanation, evidence, source(course_public/model/user), status(suggested/confirmed/rejected)}], updatedAt}` |
 
-字幕更新时依赖项（文稿/纲要）自动置 stale，重新生成产生新版本，旧版本保留。
+字幕变更后当前文稿/纲要标记 `status=stale`；重新生成成功才整体替换当前内容。
