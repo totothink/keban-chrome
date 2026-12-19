@@ -16,6 +16,7 @@
   let qualityStatus = "ready";
   let suspects = [];
   let docUnconfirmed = false;
+  let docManuallyEdited = false;
   let outlineManuallyEdited = false;
   let glossaryEntries = [];
   let outlineEditing = false;
@@ -157,6 +158,7 @@
       fromPublic.document = !!d?.fromPublic;
       docStale = !!d?.stale;
       docUnconfirmed = !!d?.basedOnUnconfirmed;
+      docManuallyEdited = !!d?.manuallyEdited;
       corrections = d?.ok && Array.isArray(d.corrections) ? d.corrections : [];
       unresolved = d?.ok && Array.isArray(d.unresolved) ? d.unresolved.filter((u) => u.status !== "dismissed") : [];
       const o = await send({ type: "GET_OUTLINE", bvid: info.bvid, cid: info.cid });
@@ -198,6 +200,7 @@
       docStale = false;
       outlineStale = false;
       docUnconfirmed = false;
+      docManuallyEdited = false;
       outlineManuallyEdited = false;
       outlineEditing = false;
       outlineDraft = null;
@@ -348,7 +351,7 @@
         <button class="btn" id="genContent" type="button">生成精读文稿与核心纲要</button>
       </div>`;
     return `
-      <div class="card-meta">AI 整理 · 点击「观看」定位 · 「展开」看全文${fromPublic.document ? " · 来源：公开版" : ""}${docStale ? ' <span class="stale-mark">待更新</span>' : ""}${docUnconfirmed ? ' <span class="stale-mark">基于未确认字幕</span>' : ""}
+      <div class="card-meta">AI 整理 · 点击「观看」定位 · 「展开」看全文${fromPublic.document ? " · 来源：公开版" : ""}${docStale ? ' <span class="stale-mark">待更新</span>' : ""}${docUnconfirmed ? ' <span class="stale-mark">基于未确认字幕</span>' : ""}${docManuallyEdited ? ' <span class="stale-mark">已手动修改</span>' : ""}
         <button class="btn" id="regenContent" type="button">重新生成</button>
         <button class="btn" id="exportDoc" type="button">导出 Markdown</button>
       </div>
@@ -359,7 +362,7 @@
           const open = docExpanded[i] === true;
           return `
         <div class="doc-line${open ? " expanded" : ""}${i === docActiveIdx ? " active" : ""}" data-doc-idx="${i}">
-          <div class="doc-title">${d.title} <button class="watch" data-dt="${d.start}" type="button">观看</button> <button class="watch" data-edit-title="${i}" type="button">改标题</button> <button class="watch" data-doc-toggle="${i}" type="button">${open ? "收起" : "展开"}</button></div>
+          <div class="doc-title">${d.title} <button class="watch" data-dt="${d.start}" type="button">观看</button> <button class="watch" data-edit-body="${i}" type="button">改正文</button> <button class="watch" data-edit-title="${i}" type="button">改标题</button> <button class="watch" data-doc-toggle="${i}" type="button">${open ? "收起" : "展开"}</button></div>
           <div class="card-meta">${fmt(d.start)}–${fmt(d.end)}</div>
           <div class="card-body doc-body">${d.body || d.content}</div>
         </div>`;
@@ -705,8 +708,8 @@
   // ---------- 渲染 ----------
   function render() {
     const body = el("body");
-    const selBtn = el("docSelEdit");
-    if (selBtn) selBtn.style.display = "none";
+    const selBar = el("docSelBar");
+    if (selBar) selBar.style.display = "none";
     el("modeBar").style.display = layout === "C" ? "flex" : "none";
     el("tabBar").style.display = layout === "A" ? "flex" : "none";
     el("layoutSwitch").textContent = layout === "C" ? "⇄ 内容" : "⇄ 学习";
@@ -924,10 +927,13 @@
 
   async function generateContent() {
     if (busy) return;
-    if (outlineManuallyEdited && outlineNodes) {
+    if ((docManuallyEdited && docSegments) || (outlineManuallyEdited && outlineNodes)) {
+      const parts = [];
+      if (docManuallyEdited && docSegments) parts.push("精读文稿");
+      if (outlineManuallyEdited && outlineNodes) parts.push("核心纲要");
       openConfirm({
         title: "覆盖手动修改",
-        text: "重新生成将覆盖你手动修改的核心纲要，是否继续？",
+        text: `重新生成将覆盖你手动修改的${parts.join("与")}，是否继续？`,
         okText: "继续生成",
         onOk: () => runGenerateContent(),
       });
@@ -952,6 +958,7 @@
         docStale = false;
         outlineStale = false;
         docUnconfirmed = !!r.basedOnUnconfirmed;
+        docManuallyEdited = false;
         outlineManuallyEdited = false;
         outlineEditing = false;
         outlineDraft = null;
@@ -1010,6 +1017,7 @@
     el("editMeta").textContent = "";
     el("editTitle").textContent = "";
     el("editInput").placeholder = "";
+    el("editInput").rows = 3;
     if (state.mode === "sub") {
       const s = subs[state.index];
       if (!s) return;
@@ -1025,6 +1033,15 @@
       el("editMeta").textContent = `${fmt(d.start)}–${fmt(d.end)}`;
       el("editInput").style.display = "";
       el("editInput").value = d.title || "";
+      el("editSave").style.display = "";
+    } else if (state.mode === "body") {
+      const d = docSegments && docSegments[state.index];
+      if (!d) return;
+      el("editTitle").textContent = "修改文稿正文";
+      el("editMeta").textContent = `${fmt(d.start)}–${fmt(d.end)} · 仅修改你的个人文稿，不改字幕`;
+      el("editInput").style.display = "";
+      el("editInput").rows = 10;
+      el("editInput").value = d.content || d.body || "";
       el("editSave").style.display = "";
     } else if (state.mode === "glossary") {
       const entry = state.id ? glossaryEntries.find((e) => e.id === state.id) : null;
@@ -1092,7 +1109,8 @@
       return;
     }
     if (!text) {
-      el("status").textContent = editState.mode === "sub" ? "字幕内容不能为空" : "段落标题不能为空";
+      el("status").textContent =
+        editState.mode === "sub" ? "字幕内容不能为空" : editState.mode === "body" ? "文稿正文不能为空" : "段落标题不能为空";
       return;
     }
     if (editState.mode === "sub") {
@@ -1113,8 +1131,20 @@
       const r = await send({ type: "EDIT_DOC_TITLE", index: editState.index, title: text });
       if (r?.ok) {
         if (Array.isArray(r.segments)) docSegments = r.segments;
+        docManuallyEdited = true;
         closeEditModal();
         el("status").textContent = "段落标题已保存";
+        render();
+      } else {
+        el("status").textContent = (r && r.error) || "保存失败";
+      }
+    } else if (editState.mode === "body") {
+      const r = await send({ type: "EDIT_DOC_BODY", index: editState.index, content: text });
+      if (r?.ok) {
+        if (Array.isArray(r.segments)) docSegments = r.segments;
+        docManuallyEdited = true;
+        closeEditModal();
+        el("status").textContent = "文稿正文已保存";
         render();
       } else {
         el("status").textContent = (r && r.error) || "保存失败";
@@ -1125,7 +1155,7 @@
   async function locateDocSelection() {
     const sel = docSel;
     if (!sel) return;
-    el("docSelEdit").style.display = "none";
+    el("docSelBar").style.display = "none";
     const seg = docSegments && docSegments[sel.docIdx];
     const segmentIds = (seg && seg.source_segment_ids) || [];
     const r = await send({ type: "FIND_SUBTITLE_LINES", segmentIds, query: sel.text });
@@ -1354,6 +1384,11 @@
       openEditModal({ mode: "title", index: Number(editTitleBtn.dataset.editTitle) });
       return;
     }
+    const editBodyBtn = e.target.closest("[data-edit-body]");
+    if (editBodyBtn) {
+      openEditModal({ mode: "body", index: Number(editBodyBtn.dataset.editBody) });
+      return;
+    }
     const pickSubBtn = e.target.closest("[data-pick-sub]");
     if (pickSubBtn) {
       openEditModal({ mode: "sub", index: Number(pickSubBtn.dataset.pickSub) });
@@ -1459,7 +1494,7 @@
   });
 
   document.addEventListener("mouseup", (e) => {
-    if (e.target.closest?.(".confirm-mask") || e.target.closest?.("#docSelEdit")) return;
+    if (e.target.closest?.(".confirm-mask") || e.target.closest?.("#docSelBar")) return;
     const sel = window.getSelection();
     const text = sel ? sel.toString().trim() : "";
     const node = sel?.anchorNode;
@@ -1467,19 +1502,27 @@
     const docLine = elNode?.closest?.(".doc-line");
     const bodyEl = elNode?.closest?.(".doc-body");
     if (!text || !docLine || !bodyEl || docLine.dataset.docIdx === undefined || !docSegments) {
-      el("docSelEdit").style.display = "none";
+      el("docSelBar").style.display = "none";
       docSel = null;
       return;
     }
     docSel = { docIdx: Number(docLine.dataset.docIdx), text };
     const rect = sel.getRangeAt(0).getBoundingClientRect();
-    const btn = el("docSelEdit");
-    btn.style.left = `${Math.max(8, Math.min(window.innerWidth - 90, rect.left))}px`;
-    btn.style.top = `${Math.max(8, Math.min(window.innerHeight - 32, rect.bottom + 6))}px`;
-    btn.style.display = "block";
+    const bar = el("docSelBar");
+    bar.style.left = `${Math.max(8, Math.min(window.innerWidth - 150, rect.left))}px`;
+    bar.style.top = `${Math.max(8, Math.min(window.innerHeight - 40, rect.bottom + 6))}px`;
+    bar.style.display = "flex";
   });
   el("docSelEdit").addEventListener("mousedown", (e) => e.preventDefault());
   el("docSelEdit").addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!docSel) return;
+    const idx = docSel.docIdx;
+    el("docSelBar").style.display = "none";
+    openEditModal({ mode: "body", index: idx });
+  });
+  el("docSelSub").addEventListener("mousedown", (e) => e.preventDefault());
+  el("docSelSub").addEventListener("click", (e) => {
     e.stopPropagation();
     locateDocSelection();
   });

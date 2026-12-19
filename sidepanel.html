@@ -755,7 +755,10 @@
         </div>
       </div>
     </div>
-    <button id="docSelEdit" class="btn" type="button" style="position: fixed; display: none; z-index: 70; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18)">修改原文</button>
+    <div id="docSelBar" style="position: fixed; display: none; z-index: 70; gap: 6px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18); border-radius: 8px; background: #fff; padding: 3px">
+      <button id="docSelEdit" class="btn" type="button">改文稿</button>
+      <button id="docSelSub" class="btn" type="button">改字幕原文</button>
+    </div>
     <div class="tabbar" id="modeBar">
       <button class="tab active" data-mode="follow" type="button">跟读</button>
       <button class="tab" data-mode="overview" type="button">纲要</button>

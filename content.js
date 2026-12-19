@@ -656,7 +656,26 @@
     const segments = doc.segments.map((s, i) => (i === index ? { ...s, title: nextTitle } : s));
     const meta = { ...(doc.meta || {}), manually_edited_title: true };
     await window.kebanDB.updateDocument(key, { segments, meta });
-    return { ok: true, segments };
+    return { ok: true, segments, manuallyEdited: true };
+  }
+
+  async function editDocBody(index, content) {
+    const info = await getPageInfo();
+    if (!info.ok) throw new Error(info.error || "未识别视频");
+    const key = videoKey(info);
+    const doc = await window.kebanDB.getDocument(key);
+    if (!doc?.segments?.[index]) throw new Error("文稿段落不存在");
+    const nextContent = String(content || "").trim();
+    if (!nextContent) throw new Error("文稿正文不能为空");
+    const segments = doc.segments.map((s, i) => {
+      if (i !== index) return s;
+      const next = { ...s, content: nextContent };
+      delete next.body;
+      return next;
+    });
+    const meta = { ...(doc.meta || {}), manually_edited_body: true };
+    await window.kebanDB.updateDocument(key, { segments, meta });
+    return { ok: true, segments, manuallyEdited: true };
   }
 
   async function saveOutlineEdit(nodes) {
@@ -792,6 +811,7 @@
               fromPublic: !!doc.fromPublic,
               stale: doc.status === "stale",
               basedOnUnconfirmed: !!doc.meta?.based_on_unconfirmed_subtitle,
+              manuallyEdited: !!(doc.meta?.manually_edited || doc.meta?.manually_edited_title || doc.meta?.manually_edited_body),
               corrections: await window.kebanDB.listCorrections(key),
               unresolved: withUnresolvedUids(doc.meta?.unresolved_items || []),
             });
@@ -809,6 +829,11 @@
                 segments,
                 fromPublic: !!cloud.fromPublic,
                 basedOnUnconfirmed: !!(d.content && d.content.meta && d.content.meta.based_on_unconfirmed_subtitle),
+                manuallyEdited: !!(
+                  d.content &&
+                  d.content.meta &&
+                  (d.content.meta.manually_edited || d.content.meta.manually_edited_title || d.content.meta.manually_edited_body)
+                ),
                 corrections: [],
                 unresolved: withUnresolvedUids((d.content && d.content.meta && d.content.meta.unresolved_items) || []),
               });
@@ -889,6 +914,13 @@
         case "EDIT_DOC_TITLE": {
           try {
             return sendResponse(await editDocTitle(msg.index, msg.title));
+          } catch (e) {
+            return sendResponse({ ok: false, error: e.message });
+          }
+        }
+        case "EDIT_DOC_BODY": {
+          try {
+            return sendResponse(await editDocBody(msg.index, msg.content));
           } catch (e) {
             return sendResponse({ ok: false, error: e.message });
           }
