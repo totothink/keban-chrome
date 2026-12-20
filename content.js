@@ -61,6 +61,7 @@
     let seriesId = null;
     let courseTitle = null;
     let sortOrder = null;
+    let catalogEpisodes = [];
     if (season && season.id) {
       seriesId = `season:${season.id}`;
       courseTitle = season.title || data.title || title;
@@ -69,9 +70,18 @@
         (e) => (e.bvid && e.bvid === bvid) || (e.cid && String(e.cid) === String(cid)),
       );
       if (idx >= 0) sortOrder = idx;
+      catalogEpisodes = episodes
+        .map((e, i) => ({
+          bvid: e.bvid || null,
+          cid: e.cid != null ? String(e.cid) : null,
+          title: e.title || "",
+          order: i,
+        }))
+        .filter((e) => e.cid);
     } else if (pages.length > 1) {
       seriesId = `multi:${bvid}`;
       courseTitle = data.title || title;
+      catalogEpisodes = pages.map((x, i) => ({ bvid, cid: String(x.cid), title: x.part || "", order: i }));
     }
     // 封面：合集封面优先，其次视频封面（B 站返回 http，统一转 https）
     const rawCover = season?.cover || data.pic || null;
@@ -86,6 +96,8 @@
       pages: pages.map((x, i) => ({ cid: x.cid, part: x.part, page: i + 1 })),
       seriesId,
       courseTitle,
+      author: data.owner?.name || null,
+      episodes: catalogEpisodes,
       sortOrder,
       cover,
     };
@@ -1310,6 +1322,7 @@
             bvid: pageInfo.bvid,
             series_id: pageInfo.seriesId,
             course_title: pageInfo.courseTitle,
+            author: pageInfo.author || null,
             cover_url: pageInfo.cover || null,
             pages: (pageInfo.pages || []).map((x) => ({
               cid: String(x.cid),
@@ -1318,6 +1331,7 @@
               order: String(x.cid) === String(pageInfo.cid) ? pageInfo.sortOrder : null,
               cover_url: pageInfo.cover || null,
             })),
+            episodes: pageInfo.episodes || [],
           });
         } catch {
           /* 归课元数据上报失败不阻塞内容同步 */
