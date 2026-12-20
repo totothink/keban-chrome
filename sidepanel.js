@@ -10,7 +10,7 @@
   let docSegments = null;
   let outlineNodes = null;
   let docStale = false; // 字幕更新后文稿待重新生成
-  let outlineStale = false;
+  let outlineStale = false; // 文稿重新生成后纲要未跟上
   let corrections = [];
   let unresolved = [];
   let qualityStatus = "ready";
@@ -31,6 +31,12 @@
   let accCountdown = 0;
   let accTimer = null;
   let fromPublic = { subtitle: false, document: false, outline: false }; // 数据是否来自公开版拉取
+  let playerState = null;
+  let docVisibleSec = 0;
+  let lastParaVisibleSec = 0;
+  let lastProgressWriteAt = 0;
+  let pendingRestoreProgress = null;
+  let restoredProgressKey = null;
 
   const el = (id) => document.getElementById(id);
   const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
@@ -92,6 +98,157 @@
     readChunk = null;
   }
 
+  // ---------- 阅读进度（读到哪一段）+ episode_finish ----------
+  function isDocViewActive() {
+    return !!docSegments && ((layout === "C" && cMode === "follow") || (layout === "A" && aTab === "doc"));
+  }
+
+  function currentDocParagraph() {
+    if (!docSegments || !isDocViewActive()) return null;
+    const bodyEl = el("body");
+    const lines = bodyEl ? bodyEl.querySelectorAll(".doc-line[data-doc-idx]") : [];
+    if (!lines.length) return null;
+    const br = bodyEl.getBoundingClientRect();
+    let picked = null;
+    for (const line of lines) {
+      if (line.getBoundingClientRect().bottom > br.top + 4) {
+        picked = line;
+        break;
+      }
+    }
+    if (!picked) picked = lines[lines.length - 1];
+    const seg = docSegments[Number(picked.dataset.docIdx)];
+    if (!seg?.paragraph_id) return null;
+    const maxScroll = Math.max(1, bodyEl.scrollHeight - bodyEl.clientHeight);
+    return { paragraph_id: seg.paragraph_id, offset_ratio: Math.min(1, Math.max(0, bodyEl.scrollTop / maxScroll)) };
+  }
+
+  function snapshotProgress() {
+    if (!lastInfo) return null;
+    const cur = currentDocParagraph();
+    if (!cur) return null;
+    return {
+      bvid: lastInfo.bvid,
+      cid: lastInfo.cid,
+      paragraph_id: cur.paragraph_id,
+      offset_ratio: cur.offset_ratio,
+      at: Date.now(),
+    };
+  }
+
+  function persistProgress(snap) {
+    if (!snap) return;
+    send({ type: "SAVE_PROGRESS", ...snap }).catch(() => {});
+    if (account.user) {
+      cloudApi("POST", `/keban/videos/${snap.bvid}/${snap.cid}/progress`, {
+        paragraph_id: snap.paragraph_id,
+        at: snap.at,
+      }).catch(() => {});
+    }
+  }
+
+  function applyPendingProgress() {
+    if (!pendingRestoreProgress?.paragraph_id || !lastInfo || !isDocViewActive()) return;
+    const key = `${lastInfo.bvid}:${lastInfo.cid}`;
+    if (restoredProgressKey === key) return;
+    const idx = docSegments.findIndex((s) => s.paragraph_id === pendingRestoreProgress.paragraph_id);
+    if (idx < 0) return;
+    const line = document.querySelector(`#body .doc-line[data-doc-idx="${idx}"]`);
+    const bodyEl = el("body");
+    if (!line || !bodyEl) return;
+    restoredProgressKey = key;
+    const top = line.getBoundingClientRect().top - bodyEl.getBoundingClientRect().top + bodyEl.scrollTop - 8;
+    bodyEl.scrollTop = Math.max(0, top);
+  }
+
+  async function fetchProgressWithDownlink(info) {
+    let prog = null;
+    try {
+      const r = await send({ type: "GET_PROGRESS", bvid: info.bvid, cid: info.cid });
+      if (r?.ok && r.progress?.paragraph_id) prog = r.progress;
+    } catch {
+      /* 本地读取失败忽略 */
+    }
+    if (account.user) {
+      try {
+        const cr = await cloudApi("GET", `/keban/videos/${info.bvid}/${info.cid}/progress`);
+        if (cr?.ok && cr.status === 200 && cr.data?.last_paragraph_id) {
+          const raw = cr.data.last_read_at;
+          const cloudAt = raw ? Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/.test(raw) ? raw : `${raw}Z`) : 0;
+          if (cloudAt > (prog?.at || 0)) {
+            prog = {
+              paragraph_id: cr.data.last_paragraph_id,
+              offset_ratio: prog?.offset_ratio || 0,
+              at: cloudAt,
+            };
+            await send({
+              type: "SAVE_PROGRESS",
+              bvid: info.bvid,
+              cid: info.cid,
+              paragraph_id: prog.paragraph_id,
+              offset_ratio: prog.offset_ratio,
+              at: prog.at,
+            });
+          }
+        }
+      } catch {
+        /* 离线/未登录忽略 */
+      }
+    }
+    return prog;
+  }
+
+  const FINISH_MARK_PREFIX = "keban_episode_finish:";
+
+  function episodeFinishMarked(bvid, cid) {
+    try {
+      return localStorage.getItem(`${FINISH_MARK_PREFIX}${bvid}:${cid}`) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function markEpisodeFinished(bvid, cid) {
+    try {
+      localStorage.setItem(`${FINISH_MARK_PREFIX}${bvid}:${cid}`, "1");
+    } catch {
+      /* 存储不可用时忽略 */
+    }
+  }
+
+  function lastParagraphId() {
+    const last = docSegments?.[docSegments.length - 1];
+    return last?.paragraph_id || null;
+  }
+
+  function lastParagraphVisible() {
+    if (!isDocViewActive()) return false;
+    const bodyEl = el("body");
+    const lines = document.querySelectorAll("#body .doc-line[data-doc-idx]");
+    if (!bodyEl || !lines.length) return false;
+    const lr = lines[lines.length - 1].getBoundingClientRect();
+    const br = bodyEl.getBoundingClientRect();
+    return lr.bottom > br.top && lr.top < br.bottom;
+  }
+
+  function reportEpisodeFinish(source) {
+    const info = lastInfo;
+    if (!info || !docSegments) return;
+    if (episodeFinishMarked(info.bvid, info.cid)) return;
+    markEpisodeFinished(info.bvid, info.cid);
+    const seg = source === "video" && docActiveIdx >= 0 ? docSegments[docActiveIdx] : null;
+    track("episode_finish", {
+      bvid: info.bvid,
+      cid: info.cid,
+      payload: {
+        source,
+        paragraph_id: seg?.paragraph_id || lastParagraphId(),
+        read_seconds: docVisibleSec,
+      },
+    });
+    flushEvents();
+  }
+
   // 定向发送到当前 tab 的 content script（不走广播，避免多标签页干扰）
   async function send(msg) {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -121,11 +278,17 @@
   // ---------- 数据刷新 ----------
   async function refresh() {
     flushReadingChunk();
+    persistProgress(snapshotProgress());
     const info = await send({ type: "GET_PAGE_INFO" });
     docActiveIdx = -1; // 换视频后重置段落高亮
     fromPublic = { subtitle: false, document: false, outline: false };
     subsFromCloud = false;
     pageReady = false;
+    playerState = null;
+    docVisibleSec = 0;
+    lastParaVisibleSec = 0;
+    pendingRestoreProgress = null;
+    restoredProgressKey = null;
     if (info?.ok) {
       lastInfo = info;
       el("reloadPage").style.display = "none";
@@ -180,6 +343,19 @@
       if (docSegments) types.push("document");
       if (outlineNodes) types.push("outline");
       const hit = !!(docSegments || outlineNodes || (subs.length && (fromPublic.subtitle || subsFromCloud)));
+      const poKey = `keban_page_open:${info.bvid}:${info.cid}`;
+      if (!sessionStorage.getItem(poKey)) {
+        sessionStorage.setItem(poKey, "1");
+        track("page_open", {
+          bvid: info.bvid,
+          cid: info.cid,
+          payload: {
+            series_id: info.seriesId || null,
+            course_title: info.courseTitle || null,
+            has_content: hit,
+          },
+        });
+      }
       track(hit ? "page_hit" : "page_miss", {
         bvid: info.bvid,
         cid: info.cid,
@@ -189,6 +365,7 @@
         },
       });
       flushEvents();
+      pendingRestoreProgress = await fetchProgressWithDownlink(info);
     } else {
       el("status").textContent = info?.error || "未识别";
       el("status").title = info?.error || "";
@@ -280,7 +457,7 @@
         <button class="btn" id="uploadSrt" type="button">${hasSubs ? "上传/替换字幕" : "上传 SRT/VTT"}</button>
         <button class="btn" id="dlVideo" type="button">下载音频</button>
       </div>
-      <div class="sub-tip">字幕有缺失？下载音频 → 用转录工具（可人工校对）生成 SRT/VTT → 上传替换。替换后会清除已有纠错记录，文稿/纲要需重新生成。</div>
+      <div class="sub-tip">字幕有缺失？下载音频 → 用转录工具（可人工校对）生成 SRT/VTT → 上传替换。替换后会清除已有纠错记录，文稿需重新生成。</div>
       <div id="dlLinks"></div>`;
     return hasSubs ? `${header}${suspectsHtml()}${lines}${tools}` : `${header}${tools}`;
   }
@@ -741,6 +918,7 @@
     document.querySelectorAll("#tabBar .tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === aTab));
     document.querySelectorAll("#modeBar .tab").forEach((t) => t.classList.toggle("active", t.dataset.mode === cMode));
     fitExpandButtons();
+    applyPendingProgress();
   }
 
   // ---------- 云端：登录 + 上传（ADR 0007） ----------
@@ -901,6 +1079,15 @@
         if (res?.ok && res.status === 200) ok++;
         else fail++;
       }
+      const progressMap = r.progress || {};
+      for (const [key, pg] of Object.entries(progressMap)) {
+        if (!pg?.paragraph_id) continue;
+        const [bvid, cid] = key.split(":");
+        await cloudApi("POST", `/keban/videos/${bvid}/${cid}/progress`, {
+          paragraph_id: pg.paragraph_id,
+          at: pg.at,
+        });
+      }
       el("status").textContent = `同步完成：成功 ${ok} 个${fail ? `，失败 ${fail} 个` : ""}`;
     } finally {
       syncing = false;
@@ -991,8 +1178,7 @@
       if (Array.isArray(r.corrections)) corrections = r.corrections;
       if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
       docStale = !!docSegments;
-      outlineStale = !!outlineNodes;
-      el("status").textContent = docStale || outlineStale ? "已撤销纠错，文稿/纲要待重新生成" : "已撤销纠错";
+      el("status").textContent = docStale ? "已撤销纠错，文稿待重新生成" : "已撤销纠错";
       render();
     } else {
       el("status").textContent = (r && r.error) || "撤销失败";
@@ -1150,9 +1336,8 @@
         if (Array.isArray(r.corrections)) corrections = r.corrections;
         if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
         docStale = !!docSegments;
-        outlineStale = !!outlineNodes;
         closeEditModal();
-        el("status").textContent = docStale || outlineStale ? "字幕已修改，文稿/纲要待重新生成" : "字幕已修改";
+        el("status").textContent = docStale ? "字幕已修改，文稿待重新生成" : "字幕已修改";
         render();
       } else {
         el("status").textContent = (r && r.error) || "保存失败";
@@ -1266,10 +1451,8 @@
         qualityStatus = "ready";
         suspects = [];
         docStale = !!docSegments;
-        outlineStale = !!outlineNodes;
         fromPublic.subtitle = false;
-        el("status").textContent =
-          docStale || outlineStale ? "字幕已替换，文稿/纲要待重新生成" : "字幕就绪（用户上传）";
+        el("status").textContent = docStale ? "字幕已替换，文稿待重新生成" : "字幕就绪（用户上传）";
         render();
       } else {
         el("status").textContent = (r && r.error) || "上传失败";
@@ -1311,7 +1494,7 @@
         srtPreviewText(items),
       ];
       if (replacing) {
-        lines.push("· 已有精读文稿/核心纲要将标记待更新，需重新生成");
+        lines.push("· 已有精读文稿将标记待更新，需重新生成");
         lines.push("· 已有字幕纠错记录将被清除");
         lines.push("· 登录状态下会自动同步并覆盖云端最新字幕");
       }
@@ -1597,6 +1780,7 @@
     }
     if (!subs.length && !docSegments) return;
     const st = await send({ type: "GET_PLAYER_STATE" });
+    playerState = st?.ok ? st : null;
     if (!st?.ok) return;
     let idx = -1;
     for (let i = 0; i < subs.length; i++) {
@@ -1628,16 +1812,44 @@
       flushEvents();
     }
   }, 1000);
+  setInterval(() => {
+    if (document.visibilityState !== "visible" || !pageReady || !lastInfo || !docSegments) return;
+    if (episodeFinishMarked(lastInfo.bvid, lastInfo.cid)) return;
+    if (!isDocViewActive()) return;
+    docVisibleSec += 1;
+    if (lastParagraphVisible()) lastParaVisibleSec += 1;
+    else lastParaVisibleSec = 0;
+    if (lastParaVisibleSec >= 3) {
+      reportEpisodeFinish("document");
+      return;
+    }
+    const dur = playerState?.duration;
+    if (docVisibleSec >= 30 && dur > 0 && playerState.currentTime / dur >= 0.9) {
+      reportEpisodeFinish("video");
+    }
+  }, 1000);
+  el("body").addEventListener(
+    "scroll",
+    () => {
+      const now = Date.now();
+      if (now - lastProgressWriteAt < 5000) return;
+      lastProgressWriteAt = now;
+      persistProgress(snapshotProgress());
+    },
+    { passive: true },
+  );
   setInterval(flushEvents, EVENT_FLUSH_MS);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       flushReadingChunk();
       flushEvents();
+      persistProgress(snapshotProgress());
     }
   });
   window.addEventListener("pagehide", () => {
     flushReadingChunk();
     flushEvents();
+    persistProgress(snapshotProgress());
   });
 
   // ---------- 初始化 ----------

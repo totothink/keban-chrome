@@ -2,7 +2,7 @@
 // 运行于 content script（页面 origin），sidepanel 通过消息访问
 (() => {
   const DB_NAME = "keban";
-  const DB_VERSION = 4; // v4: glossaries 术语表 store
+  const DB_VERSION = 5; // v5: progress 阅读进度 store
   const STORES = {
     subtitles: "subtitles",
     video_documents: "video_documents",
@@ -28,6 +28,9 @@
         }
         if (!db.objectStoreNames.contains("glossaries")) {
           db.createObjectStore("glossaries", { keyPath: "courseKey" });
+        }
+        if (!db.objectStoreNames.contains("progress")) {
+          db.createObjectStore("progress", { keyPath: "videoKey" });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -204,7 +207,7 @@
 
   async function saveUserEdit(videoKey, correction, superseded = [], subtitle) {
     const db = await open();
-    const names = ["corrections", STORES.subtitles, STORES.video_documents, STORES.video_analysis];
+    const names = ["corrections", STORES.subtitles, STORES.video_documents];
     const t = db.transaction(names, "readwrite");
     const corrStore = t.objectStore("corrections");
     for (const r of superseded) corrStore.put(r);
@@ -218,7 +221,6 @@
       fromCloud: false,
     });
     queueMarkStale(t.objectStore(STORES.video_documents), videoKey);
-    queueMarkStale(t.objectStore(STORES.video_analysis), videoKey);
     await txDone(t);
     notify(videoKey);
   }
@@ -304,7 +306,7 @@
 
   async function rejectCorrection(videoKey, correctionId, subtitle) {
     const db = await open();
-    const names = ["corrections", STORES.subtitles, STORES.video_documents, STORES.video_analysis];
+    const names = ["corrections", STORES.subtitles, STORES.video_documents];
     const t = db.transaction(names, "readwrite");
     const corrStore = t.objectStore("corrections");
     const req = corrStore.get(Number(correctionId));
@@ -323,7 +325,6 @@
         fromCloud: false,
       });
       queueMarkStale(t.objectStore(STORES.video_documents), videoKey);
-      queueMarkStale(t.objectStore(STORES.video_analysis), videoKey);
     };
     await txDone(t);
     if (result) notify(videoKey);
@@ -350,6 +351,28 @@
     const t = db.transaction(storeNames, "readwrite");
     for (const name of storeNames) queueMarkStale(t.objectStore(name), videoKey);
     await txDone(t);
+  }
+
+  async function getProgress(videoKey) {
+    const db = await open();
+    const t = db.transaction("progress", "readonly");
+    return (await reqResult(t.objectStore("progress").get(videoKey))) || null;
+  }
+
+  async function saveProgress(videoKey, { paragraph_id, offset_ratio = 0, at = Date.now() }) {
+    const db = await open();
+    const t = db.transaction("progress", "readwrite");
+    t.objectStore("progress").put({ videoKey, paragraph_id, offset_ratio, at });
+    await txDone(t);
+  }
+
+  async function listProgress() {
+    const db = await open();
+    const t = db.transaction("progress", "readonly");
+    const rows = await reqResult(t.objectStore("progress").getAll());
+    const out = {};
+    for (const r of rows) out[r.videoKey] = { paragraph_id: r.paragraph_id, offset_ratio: r.offset_ratio, at: r.at };
+    return out;
   }
 
   // 列出全部视频的最新内容，按 videoKey 聚合（全量同步用）
@@ -413,9 +436,10 @@
     clearCorrections,
     listLatest,
     backfillTitle,
+    getProgress,
+    saveProgress,
+    listProgress,
     markDocumentStale: (videoKey) => markStaleStores(videoKey, [STORES.video_documents]),
-    markAnalysisStale: (videoKey) => markStaleStores(videoKey, [STORES.video_analysis]),
-    markContentStale: (videoKey) => markStaleStores(videoKey, [STORES.video_documents, STORES.video_analysis]),
   };
 
   window.kebanDB = api;

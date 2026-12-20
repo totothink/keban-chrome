@@ -752,7 +752,22 @@
         case "GET_LOCAL_CONTENTS": {
           if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
           const videos = await window.kebanDB.listLatest();
-          return sendResponse({ ok: true, videos });
+          const progress = await window.kebanDB.listProgress();
+          return sendResponse({ ok: true, videos, progress });
+        }
+        case "GET_PROGRESS": {
+          if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
+          const progress = await window.kebanDB.getProgress(`${msg.bvid}:${msg.cid}`);
+          return sendResponse({ ok: true, progress });
+        }
+        case "SAVE_PROGRESS": {
+          if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
+          await window.kebanDB.saveProgress(`${msg.bvid}:${msg.cid}`, {
+            paragraph_id: msg.paragraph_id,
+            offset_ratio: msg.offset_ratio,
+            at: msg.at,
+          });
+          return sendResponse({ ok: true });
         }
         case "GET_PLAYER_STATE":
           return sendResponse(getPlayerState());
@@ -1036,7 +1051,7 @@
                 const meta = { ...(doc.meta || {}), unresolved_items: [], corrections_applied: [] };
                 await window.kebanDB.updateDocumentMeta(key, meta);
               }
-              await window.kebanDB.markContentStale(key);
+              await window.kebanDB.markDocumentStale(key);
             }
             subsCache = items;
             return sendResponse({ ok: true, subtitles: items, source: "user_upload", qualityStatus: "ready", suspects: [] });
@@ -1099,7 +1114,21 @@
       contents,
       confirm: true,
     });
-    return !!(r?.ok && r.status === 200);
+    if (!(r?.ok && r.status === 200)) return false;
+    const progress = await window.kebanDB.getProgress(key);
+    if (progress?.paragraph_id) {
+      try {
+        await window.kebanCloud.cloudApi(
+          "POST",
+          `/keban/videos/${bvid}/${cid}/progress`,
+          { paragraph_id: progress.paragraph_id, at: progress.at },
+          true,
+        );
+      } catch {
+        /* 进度同步失败不阻塞内容同步 */
+      }
+    }
+    return true;
   }
 
   async function flushAutoSync() {
