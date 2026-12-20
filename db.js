@@ -463,6 +463,11 @@
     return out;
   }
 
+  function isValidVideoKey(key) {
+    const [bvid, cid] = String(key || "").split(":");
+    return !!(bvid && cid && bvid !== "undefined" && cid !== "undefined" && bvid !== "null" && cid !== "null");
+  }
+
   // 列出全部视频的最新内容，按 videoKey 聚合（全量同步用）
   async function listLatest() {
     const db = await open();
@@ -476,6 +481,7 @@
       const rows = await reqResult(t.objectStore(store).getAll());
       for (const r of rows) {
         if (r.isLatest !== 1) continue;
+        if (!isValidVideoKey(r.videoKey)) continue;
         if (!out[r.videoKey]) out[r.videoKey] = {};
         out[r.videoKey][field] = r;
       }

@@ -1135,6 +1135,8 @@
       let ok = 0;
       let fail = 0;
       for (const [i, key] of keys.entries()) {
+        const [bvid, cid] = key.split(":");
+        if (!bvid || !cid || bvid === "undefined" || cid === "undefined") continue;
         const rec = r.videos[key];
         const contents = {};
         if (rec.subtitle?.items?.length)
@@ -1143,7 +1145,6 @@
           contents.document = { segments: rec.document.segments, meta: rec.document.meta || {} };
         if (rec.outline?.nodes) contents.outline = { nodes: rec.outline.nodes };
         if (!Object.keys(contents).length) continue;
-        const [bvid, cid] = key.split(":");
         const title = rec.subtitle?.title || rec.document?.title || rec.outline?.title || null;
         const sameBvid = lastInfo && lastInfo.bvid === bvid;
         const pg = sameBvid ? (lastInfo.pages || []).find((x) => String(x.cid) === String(cid)) : null;
@@ -1172,6 +1173,7 @@
       for (const [key, pg] of Object.entries(progressMap)) {
         if (!pg?.paragraph_id) continue;
         const [bvid, cid] = key.split(":");
+        if (!bvid || !cid || bvid === "undefined" || cid === "undefined") continue;
         await cloudApi("POST", `/keban/videos/${bvid}/${cid}/progress`, {
           paragraph_id: pg.paragraph_id,
           at: pg.at,
