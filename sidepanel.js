@@ -1021,6 +1021,9 @@
     el("editSave").style.display = "none";
     el("editMeta").textContent = "";
     el("editTitle").textContent = "";
+    const fieldsParent = el("editField1").parentNode;
+    if (state.mode === "doc") fieldsParent.insertBefore(el("editField2"), el("editField1"));
+    else fieldsParent.insertBefore(el("editField1"), el("editField2"));
     if (state.mode === "sub") {
       const s = subs[state.index];
       if (!s) return;
