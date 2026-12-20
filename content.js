@@ -11,35 +11,59 @@
     return Number(new URLSearchParams(location.search).get("p")) || 1;
   }
 
-  let viewCache = null; // 首次调 view 接口后缓存（SPA 切换不重复拉取）
+  let viewCache = null; // 按 bvid 缓存 view 接口数据
+  let viewCacheBvid = null;
+  let viewFetchPromise = null;
+  let viewFetchBvid = null;
+
+  async function getViewData(bvid) {
+    if (viewCache && viewCacheBvid === bvid) return viewCache;
+    if (!viewFetchPromise || viewFetchBvid !== bvid) {
+      viewFetchBvid = bvid;
+      viewFetchPromise = biliFetch("https://api.bilibili.com/x/web-interface/view", { bvid })
+        .then((view) => {
+          if (view?.data) {
+            viewCache = view.data;
+            viewCacheBvid = bvid;
+          }
+          return view?.data || null;
+        })
+        .catch(() => null)
+        .finally(() => {
+          if (viewFetchBvid === bvid) viewFetchPromise = null;
+        });
+    }
+    await viewFetchPromise;
+    return viewCacheBvid === bvid ? viewCache : null;
+  }
+
   async function getPageInfo() {
     const bvid = pageBvid();
     if (!bvid) return { ok: false, error: "非视频页" };
     const p = pageIndex();
-    if (!viewCache) {
-      const view = await biliFetch("https://api.bilibili.com/x/web-interface/view", { bvid });
-      if (view?.data) viewCache = view.data;
-    }
-    if (!viewCache) return { ok: false, error: "获取视频信息失败" };
-    // cid 优先取播放器实时数据（SPA 切分集时 __playinfo__ 更新，URL 参数可能不变）
-    let cid = window.__playinfo__?.data?.cid;
+    const data = await getViewData(bvid);
+    if (!data) return { ok: false, error: "获取视频信息失败" };
+    const pages = data.pages || [];
+    // __playinfo__ 在合集切换 bvid 时可能仍是旧视频的，只有落在当前视频分集里才可信
+    const liveCid = window.__playinfo__?.data?.cid;
+    let cid = null;
+    if (liveCid && pages.some((x) => String(x.cid) === String(liveCid))) cid = liveCid;
     if (!cid) {
-      const page = viewCache.pages?.[p - 1] || viewCache.pages?.[0];
+      const page = pages[p - 1] || pages[0];
       cid = page?.cid;
     }
     // 分集标题：用当前 cid 匹配分集列表（h1 是课程总标题，不能直接用）
-    const pages = viewCache.pages || [];
-    const page = pages.find((x) => x.cid === cid);
+    const page = pages.find((x) => String(x.cid) === String(cid));
     const part = page?.part || null;
-    const title = document.querySelector("h1")?.textContent?.trim() || document.title.split("_")[0] || bvid;
+    const title = data.title || document.querySelector("h1")?.textContent?.trim() || document.title.split("_")[0] || bvid;
     // 自动归课元数据：合集（season:{id}）优先，其次多分P（multi:{bvid}）
-    const season = viewCache.ugc_season;
+    const season = data.ugc_season;
     let seriesId = null;
     let courseTitle = null;
     let sortOrder = null;
     if (season && season.id) {
       seriesId = `season:${season.id}`;
-      courseTitle = season.title || viewCache.title || title;
+      courseTitle = season.title || data.title || title;
       const episodes = (season.sections || []).flatMap((sec) => sec.episodes || []);
       const idx = episodes.findIndex(
         (e) => (e.bvid && e.bvid === bvid) || (e.cid && String(e.cid) === String(cid)),
@@ -47,10 +71,10 @@
       if (idx >= 0) sortOrder = idx;
     } else if (pages.length > 1) {
       seriesId = `multi:${bvid}`;
-      courseTitle = viewCache.title || title;
+      courseTitle = data.title || title;
     }
     // 封面：合集封面优先，其次视频封面（B 站返回 http，统一转 https）
-    const rawCover = season?.cover || viewCache.pic || null;
+    const rawCover = season?.cover || data.pic || null;
     const cover = rawCover ? String(rawCover).replace(/^http:\/\//, "https://") : null;
     return {
       ok: true,
