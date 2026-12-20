@@ -1088,9 +1088,9 @@
     autoSyncTimer = setTimeout(() => flushAutoSync(), delay);
   }
 
-  // 上传单个视频的本地最新内容；返回是否成功（失败保留在队列中，下次触发重试）
+  // 上传单个视频的本地最新内容；失败保留在队列中，下次触发重试
   async function syncOneVideo(key, page = null, meta = null) {
-    if (!window.kebanDB || !window.kebanCloud) return false;
+    if (!window.kebanDB || !window.kebanCloud) return { ok: false };
     const [bvid, cid] = key.split(":");
     const [sub, doc, ana] = await Promise.all([
       window.kebanDB.getSubtitle(key),
@@ -1101,7 +1101,7 @@
     if (sub?.items?.length) contents.subtitle = { items: sub.items, source: sub.source || "platform_ai" };
     if (doc?.segments?.length) contents.document = { segments: doc.segments, meta: doc.meta || {} };
     if (ana?.nodes) contents.outline = { nodes: ana.nodes };
-    if (!Object.keys(contents).length) return true;
+    if (!Object.keys(contents).length) return { ok: true };
     const title = sub?.title || doc?.title || ana?.title || null;
     const r = await window.kebanCloud.cloudApi("POST", `/keban/videos/${bvid}/${cid}`, {
       version: Date.now(),
@@ -1114,7 +1114,7 @@
       contents,
       confirm: true,
     });
-    if (!(r?.ok && r.status === 200)) return false;
+    if (!(r?.ok && r.status === 200)) return { ok: false, unauthorized: r?.ok && r.status === 401 };
     const progress = await window.kebanDB.getProgress(key);
     if (progress?.paragraph_id) {
       try {
@@ -1128,7 +1128,7 @@
         /* 进度同步失败不阻塞内容同步 */
       }
     }
-    return true;
+    return { ok: true };
   }
 
   async function flushAutoSync() {
@@ -1169,20 +1169,31 @@
       if (!dirty.length) return;
       for (const key of dirty) {
         const [bvid, cid] = key.split(":");
+        if (!bvid || !cid || bvid === "undefined" || cid === "undefined") {
+          await removeDirty(key);
+          continue;
+        }
         let page = null;
         let meta = null;
         if (pageInfo && pageInfo.bvid === bvid) {
           const pg = (pageInfo.pages || []).find((x) => String(x.cid) === String(cid));
-          page = pg?.page || (pageInfo.cid === cid ? pageInfo.page : null);
+          page = pg?.page || (String(pageInfo.cid) === String(cid) ? pageInfo.page : null);
           meta = {
             seriesId: pageInfo.seriesId || null,
             courseTitle: pageInfo.courseTitle || null,
-            sortOrder: pageInfo.cid === cid ? pageInfo.sortOrder : null,
+            sortOrder: String(pageInfo.cid) === String(cid) ? pageInfo.sortOrder : null,
             cover: pageInfo.cover || null,
           };
         }
-        const ok = await syncOneVideo(key, page, meta);
-        if (!ok) break; // 失败保留队列，下次触发重试
+        const res = await syncOneVideo(key, page, meta);
+        if (!res.ok) {
+          if (res.unauthorized) {
+            await chrome.storage.local.remove(["keban_token", "keban_user"]);
+            await chrome.storage.local.set({ keban_auth_expired: true });
+            return;
+          }
+          break; // 失败保留队列，下次触发重试
+        }
         await removeDirty(key);
       }
     } finally {

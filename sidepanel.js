@@ -27,6 +27,7 @@
   let docExpanded = {};
   let docActiveIdx = -1; // 播放时间命中的文稿段落索引（-1 表示不在任何段落内）
   const account = { user: null }; // 登录态（token 存 chrome.storage.local）
+  let authExpired = false;
   let accMode = "code"; // 验证码登录（默认）| 密码登录
   let accCountdown = 0;
   let accTimer = null;
@@ -67,10 +68,12 @@
 
   function track(eventType, { bvid = null, cid = null, payload = {} } = {}) {
     const info = lastInfo || {};
+    const b = bvid ?? info.bvid ?? null;
+    const c = cid ?? info.cid ?? null;
     eventQueue.push({
       event_type: eventType,
-      bvid: bvid ?? info.bvid ?? null,
-      cid: cid ?? info.cid ?? null,
+      bvid: b != null && b !== "" ? String(b) : null,
+      cid: c != null && c !== "" ? String(c) : null,
       payload,
     });
     if (eventQueue.length >= 30) flushEvents();
@@ -387,6 +390,7 @@
       suspects = [];
       glossaryEntries = [];
     }
+    if (authExpired) el("status").textContent = "登录已过期，请重新登录";
     render();
   }
 
@@ -926,12 +930,33 @@
     if (resp?.data?.token) {
       await chrome.storage.local.set({ keban_token: resp.data.token, keban_user: resp.data.user });
       account.user = resp.data.user;
+      authExpired = false;
     }
   }
 
   async function initAccount() {
-    const { keban_token, keban_user } = await chrome.storage.local.get(["keban_token", "keban_user"]);
-    account.user = keban_token ? keban_user || { email: "已登录" } : null;
+    const { keban_token, keban_user, keban_auth_expired } = await chrome.storage.local.get([
+      "keban_token",
+      "keban_user",
+      "keban_auth_expired",
+    ]);
+    authExpired = !!keban_auth_expired && !keban_token;
+    if (keban_auth_expired) await chrome.storage.local.remove("keban_auth_expired");
+    if (!keban_token) {
+      account.user = null;
+      return;
+    }
+    account.user = keban_user || { email: "已登录" };
+    try {
+      const r = await cloudApi("GET", "/auth/me", null, true);
+      if (r?.ok && r.status === 401) {
+        await chrome.storage.local.remove(["keban_token", "keban_user"]);
+        account.user = null;
+        authExpired = true;
+      }
+    } catch {
+      /* 离线时保留本地登录态 */
+    }
   }
 
   function renderAccMode() {
@@ -1853,6 +1878,17 @@
   });
 
   // ---------- 初始化 ----------
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local" || !changes.keban_token) return;
+    if (!changes.keban_token.newValue) {
+      account.user = null;
+      authExpired = true;
+      el("status").textContent = "登录已过期，请重新登录";
+      renderAccount();
+    } else {
+      authExpired = false;
+    }
+  });
   (async () => {
     const saved = await chrome.storage.local.get(["layout"]);
     if (saved.layout === "A") layout = "A";
