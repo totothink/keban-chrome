@@ -38,6 +38,10 @@
   let lastProgressWriteAt = 0;
   let pendingRestoreProgress = null;
   let restoredProgressKey = null;
+  let hasPrevious = false;
+  let cloudUpdateInfo = null;
+  let interactedSinceRefresh = false;
+  let ignoreScrollUntil = 0;
 
   const el = (id) => document.getElementById(id);
   const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
@@ -161,7 +165,58 @@
     if (!line || !bodyEl) return;
     restoredProgressKey = key;
     const top = line.getBoundingClientRect().top - bodyEl.getBoundingClientRect().top + bodyEl.scrollTop - 8;
+    ignoreScrollUntil = Date.now() + 300;
     bodyEl.scrollTop = Math.max(0, top);
+  }
+
+  // ---------- D10：按集同步的更新提示条 ----------
+  function renderSyncBar() {
+    const bar = el("syncBar");
+    if (!bar) return;
+    if (!cloudUpdateInfo) {
+      bar.style.display = "none";
+      bar.innerHTML = "";
+      return;
+    }
+    const conflict = cloudUpdateInfo.kind === "conflict";
+    bar.style.display = "flex";
+    bar.innerHTML = `<span>${conflict ? "云端也有更新 · 本机改动未同步" : "这一集有更新"}</span><button class="watch" id="syncBarApply" type="button">${conflict ? "用云端的" : "切换到最新"}</button>`;
+  }
+
+  async function applyCloudUpdate() {
+    if (!lastInfo) return;
+    const r = await send({ type: "APPLY_CLOUD_UPDATE", bvid: lastInfo.bvid, cid: lastInfo.cid });
+    if (r?.ok) {
+      cloudUpdateInfo = null;
+      renderSyncBar();
+      await refresh();
+      el("status").textContent = "已更新为云端最新";
+    } else {
+      el("status").textContent = (r && r.error) || "更新失败";
+    }
+  }
+
+  async function checkCloudUpdate(info) {
+    const bvid = info.bvid;
+    const cid = info.cid;
+    try {
+      const r = await send({ type: "CHECK_CLOUD_UPDATE", bvid, cid });
+      if (!r?.ok || !r.cloudNewer) return;
+      if (!lastInfo || lastInfo.bvid !== bvid || String(lastInfo.cid) !== String(cid)) return;
+      if (r.localUnsynced) {
+        cloudUpdateInfo = { kind: "conflict" };
+        renderSyncBar();
+        return;
+      }
+      if (!interactedSinceRefresh) {
+        await applyCloudUpdate();
+        return;
+      }
+      cloudUpdateInfo = { kind: "update" };
+      renderSyncBar();
+    } catch {
+      /* 检查更新失败忽略 */
+    }
   }
 
   async function fetchProgressWithDownlink(info) {
@@ -292,6 +347,10 @@
     lastParaVisibleSec = 0;
     pendingRestoreProgress = null;
     restoredProgressKey = null;
+    hasPrevious = false;
+    cloudUpdateInfo = null;
+    interactedSinceRefresh = false;
+    renderSyncBar();
     if (info?.ok) {
       lastInfo = info;
       el("reloadPage").style.display = "none";
@@ -325,6 +384,7 @@
       docStale = !!d?.stale;
       docUnconfirmed = !!d?.basedOnUnconfirmed;
       docManuallyEdited = !!d?.manuallyEdited;
+      hasPrevious = !!d?.hasPrevious;
       corrections = d?.ok && Array.isArray(d.corrections) ? d.corrections : [];
       unresolved = d?.ok && Array.isArray(d.unresolved) ? d.unresolved.filter((u) => u.status !== "dismissed") : [];
       const o = await send({ type: "GET_OUTLINE", bvid: info.bvid, cid: info.cid });
@@ -332,6 +392,7 @@
       fromPublic.outline = !!o?.fromPublic;
       outlineStale = !!o?.stale;
       outlineManuallyEdited = !!o?.manuallyEdited;
+      if (o?.hasPrevious) hasPrevious = true;
       outlineEditing = false;
       outlineDraft = null;
       try {
@@ -392,6 +453,7 @@
     }
     if (authExpired) el("status").textContent = "登录已过期，请重新登录";
     render();
+    if (pageReady && account.user && lastInfo) void checkCloudUpdate(lastInfo);
   }
 
   // ---------- 共用片段 ----------
@@ -529,11 +591,12 @@
       return `
       <div class="gen-area">
         <div class="empty">该视频尚未生成精读文稿</div>
-        <button class="btn" id="genContent" type="button">生成精读文稿与核心纲要</button>
+        <button class="btn" id="genContent" data-gen="all" type="button">生成精读文稿与核心纲要</button>
       </div>`;
     return `
       <div class="card-meta">AI 整理 · 点击「观看」定位 · 「展开」看全文${fromPublic.document ? " · 来源：公开版" : ""}${docStale ? ' <span class="stale-mark">待更新</span>' : ""}${docUnconfirmed ? ' <span class="stale-mark">基于未确认字幕</span>' : ""}${docManuallyEdited ? ' <span class="stale-mark">已手动修改</span>' : ""}
-        <button class="btn" id="regenContent" type="button">重新生成</button>
+        <button class="btn" id="regenContent" data-gen="doc" type="button">重新生成文稿</button>
+        ${hasPrevious ? '<button class="btn" id="restorePrevious" type="button">恢复上一版</button>' : ""}
         <button class="btn" id="exportDoc" type="button">导出 Markdown</button>
       </div>
       ${correctionsHtml()}
@@ -857,7 +920,7 @@
       return `
       <div class="gen-area">
         <div class="empty">该视频尚未生成核心纲要</div>
-        <button class="btn" id="genContent" type="button">生成精读文稿与核心纲要</button>
+        <button class="btn" id="genContent" data-gen="${docSegments ? "outline" : "all"}" type="button">${docSegments ? "生成核心纲要" : "生成精读文稿与核心纲要"}</button>
       </div>`;
     if (outlineEditing && outlineDraft) {
       return `
@@ -868,7 +931,7 @@
       ${outlineEditHtml(outlineDraft)}`;
     }
     return `
-      <div class="card-meta">AI 提炼 · 点击「观看」定位${fromPublic.outline ? " · 来源：公开版" : ""}${outlineStale ? ' <span class="stale-mark">待更新</span>' : ""}${outlineManuallyEdited ? ' <span class="stale-mark">已手动修改</span>' : ""} <button class="btn" id="editOutline" type="button">编辑</button> <button class="btn" id="regenContent" type="button">重新生成</button> <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
+      <div class="card-meta">AI 提炼 · 点击「观看」定位${fromPublic.outline ? " · 来源：公开版" : ""}${outlineStale ? ' <span class="stale-mark">待更新</span>' : ""}${outlineManuallyEdited ? ' <span class="stale-mark">已手动修改</span>' : ""} <button class="btn" id="editOutline" type="button">编辑</button> <button class="btn" id="regenContent" data-gen="outline" type="button">刷新纲要</button> ${hasPrevious ? '<button class="btn" id="restorePrevious" type="button">恢复上一版</button>' : ""} <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
       ${outlineStructuredHtml(outlineNodes)}`;
   }
 
@@ -1090,8 +1153,10 @@
         const sort_order = sameBvid && lastInfo.cid === cid ? (lastInfo.sortOrder ?? null) : null;
         const cover_url = sameBvid ? lastInfo.cover || null : null;
         el("status").textContent = `正在同步 ${i + 1}/${keys.length}…`;
+        const version =
+          Math.max(rec.subtitle?.version || 0, rec.document?.version || 0, rec.outline?.version || 0) || Date.now();
         const res = await cloudApi("POST", `/keban/videos/${bvid}/${cid}`, {
-          version: Date.now(),
+          version,
           title,
           page,
           series_id,
@@ -1099,7 +1164,6 @@
           sort_order,
           cover_url,
           contents,
-          confirm: true,
         });
         if (res?.ok && res.status === 200) ok++;
         else fail++;
@@ -1137,45 +1201,64 @@
     el("srtConfirm").style.display = "none";
   }
 
-  async function generateContent() {
+  function applyDocResult(r) {
+    if (Array.isArray(r.subtitles)) subs = r.subtitles;
+    docSegments = r.segments;
+    corrections = Array.isArray(r.corrections) ? r.corrections : [];
+    unresolved = Array.isArray(r.unresolved) ? r.unresolved.filter((u) => u.status !== "dismissed") : [];
+    if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
+    docStale = false;
+    docUnconfirmed = !!r.basedOnUnconfirmed;
+    docManuallyEdited = false;
+    fromPublic.subtitle = false;
+    fromPublic.document = false;
+    hasPrevious = !!r.hasPrevious;
+  }
+
+  // D8：首次生成依次走完两步（文稿先落库可读，再生成纲要；纲要失败保留文稿）
+  async function generateAll() {
     if (busy) return;
-    if ((docManuallyEdited && docSegments) || (outlineManuallyEdited && outlineNodes)) {
-      const parts = [];
-      if (docManuallyEdited && docSegments) parts.push("精读文稿");
-      if (outlineManuallyEdited && outlineNodes) parts.push("核心纲要");
+    if (docSegments) return generateDocument();
+    busy = true;
+    el("status").textContent = "正在生成精读文稿（AI 整理中）…";
+    try {
+      const r = await send({ type: "GENERATE_DOCUMENT" });
+      if (!(r?.ok && r.segments?.length)) {
+        el("status").textContent = (r && r.error) || "生成失败";
+        return;
+      }
+      applyDocResult(r);
+      render();
+    } finally {
+      busy = false;
+    }
+    await runOutlineGeneration({ snapshot: false });
+  }
+
+  async function generateDocument() {
+    if (busy) return;
+    if (docManuallyEdited && docSegments) {
       openConfirm({
         title: "覆盖手动修改",
-        text: `重新生成将覆盖你手动修改的${parts.join("与")}，是否继续？`,
+        text: "重新生成将覆盖你手动修改的精读文稿，是否继续？",
         okText: "继续生成",
-        onOk: () => runGenerateContent(),
+        onOk: () => runDocumentGeneration(),
       });
       return;
     }
-    return runGenerateContent();
+    return runDocumentGeneration();
   }
 
-  async function runGenerateContent() {
+  async function runDocumentGeneration() {
     if (busy) return;
     busy = true;
-    el("status").textContent = "正在生成精读文稿与核心纲要（AI 整理中）…";
+    el("status").textContent = "正在生成精读文稿（AI 整理中）…";
     try {
-      const r = await send({ type: "GENERATE_CONTENT" });
-      if (r?.ok && r.segments?.length && r.nodes && !Array.isArray(r.nodes)) {
-        if (Array.isArray(r.subtitles)) subs = r.subtitles;
-        docSegments = r.segments;
-        outlineNodes = r.nodes;
-        corrections = Array.isArray(r.corrections) ? r.corrections : [];
-        unresolved = Array.isArray(r.unresolved) ? r.unresolved.filter((u) => u.status !== "dismissed") : [];
-        if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
-        docStale = false;
-        outlineStale = false;
-        docUnconfirmed = !!r.basedOnUnconfirmed;
-        docManuallyEdited = false;
-        outlineManuallyEdited = false;
-        outlineEditing = false;
-        outlineDraft = null;
-        fromPublic = { subtitle: false, document: false, outline: false };
-        el("status").textContent = "精读文稿与核心纲要已生成";
+      const r = await send({ type: "GENERATE_DOCUMENT" });
+      if (r?.ok && r.segments?.length) {
+        applyDocResult(r);
+        if (outlineNodes) outlineStale = true;
+        el("status").textContent = outlineNodes ? "精读文稿已更新，核心纲要待更新" : "精读文稿已生成";
       } else {
         el("status").textContent = (r && r.error) || "生成失败";
       }
@@ -1183,6 +1266,66 @@
       busy = false;
       render();
     }
+  }
+
+  async function generateOutline() {
+    if (busy) return;
+    if (!docSegments) {
+      el("status").textContent = "需先生成精读文稿";
+      return;
+    }
+    if (outlineManuallyEdited && outlineNodes) {
+      openConfirm({
+        title: "覆盖手动修改",
+        text: "刷新纲要将覆盖你手动修改的核心纲要，是否继续？",
+        okText: "继续生成",
+        onOk: () => runOutlineGeneration(),
+      });
+      return;
+    }
+    return runOutlineGeneration();
+  }
+
+  async function runOutlineGeneration({ snapshot = true } = {}) {
+    if (busy) return;
+    busy = true;
+    el("status").textContent = "正在生成核心纲要（AI 提炼中）…";
+    render();
+    try {
+      const r = await send({ type: "GENERATE_OUTLINE", snapshot });
+      if (r?.ok && r.nodes && !Array.isArray(r.nodes)) {
+        outlineNodes = r.nodes;
+        outlineStale = false;
+        outlineManuallyEdited = false;
+        outlineEditing = false;
+        outlineDraft = null;
+        fromPublic.outline = false;
+        hasPrevious = !!r.hasPrevious;
+        el("status").textContent = "核心纲要已生成";
+      } else {
+        el("status").textContent = `核心纲要生成失败：${(r && r.error) || "未知错误"}（文稿保留，可重试）`;
+      }
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  function restorePreviousFlow() {
+    openConfirm({
+      title: "恢复上一版",
+      text: "用上一版整组替换当前的精读文稿与核心纲要？",
+      okText: "恢复",
+      onOk: async () => {
+        const r = await send({ type: "RESTORE_PREVIOUS" });
+        if (r?.ok) {
+          await refresh();
+          el("status").textContent = "已恢复上一版";
+        } else {
+          el("status").textContent = (r && r.error) || "恢复失败";
+        }
+      },
+    });
   }
 
   async function confirmCorrection(id) {
@@ -1285,7 +1428,7 @@
       el("editTitle").textContent = "未在字幕中找到";
       el("editMeta").textContent = `选中文字：${state.query}`;
       el("editCandidates").innerHTML =
-        '<div class="corr-reason">该错误可能来自文稿生成而非字幕。</div><button class="btn" data-regen-content type="button" style="margin-top:8px">重新生成文稿与纲要</button>';
+        '<div class="corr-reason">该错误可能来自文稿生成而非字幕。</div><button class="btn" data-regen-content type="button" style="margin-top:8px">重新生成文稿</button>';
     }
     el("editMask").style.display = "flex";
     if (state.mode === "doc") {
@@ -1548,6 +1691,7 @@
   // ---------- 事件 ----------
   // 委托挂 document：头部登录按钮等元素在 #body 内容容器之外
   document.addEventListener("click", (e) => {
+    interactedSinceRefresh = true;
     // 显性观看（不冒泡干扰文本选中）
     const tBtn = e.target.closest("[data-t]");
     if (tBtn) {
@@ -1569,10 +1713,22 @@
       return;
     }
     if (e.target.closest("#genContent") || e.target.closest("#regenContent")) {
+      const btn = e.target.closest("#genContent") || e.target.closest("#regenContent");
+      const mode = btn.dataset.gen || "all";
       track("generate_click", {
-        payload: { type: "content", action: e.target.closest("#regenContent") ? "regenerate" : "generate" },
+        payload: { type: "content", action: btn.id === "regenContent" ? "regenerate" : "generate" },
       });
-      generateContent();
+      if (mode === "doc") generateDocument();
+      else if (mode === "outline") generateOutline();
+      else generateAll();
+      return;
+    }
+    if (e.target.closest("#restorePrevious")) {
+      restorePreviousFlow();
+      return;
+    }
+    if (e.target.closest("#syncBarApply")) {
+      applyCloudUpdate();
       return;
     }
     const confirmBtn = e.target.closest("[data-confirm-corr]");
@@ -1607,7 +1763,7 @@
     }
     if (e.target.closest("[data-regen-content]")) {
       closeEditModal();
-      generateContent();
+      generateDocument();
       return;
     }
     const suspectOk = e.target.closest("[data-suspect-ok]");
@@ -1856,6 +2012,7 @@
   el("body").addEventListener(
     "scroll",
     () => {
+      if (Date.now() >= ignoreScrollUntil) interactedSinceRefresh = true;
       const now = Date.now();
       if (now - lastProgressWriteAt < 5000) return;
       lastProgressWriteAt = now;

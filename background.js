@@ -71,7 +71,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case "SEEK_TO":
       case "GET_SUBTITLES":
       case "GET_DOCUMENT":
-      case "GENERATE_CONTENT":
+      case "GENERATE_DOCUMENT":
+      case "GENERATE_OUTLINE":
+      case "RESTORE_PREVIOUS":
+      case "CHECK_CLOUD_UPDATE":
+      case "APPLY_CLOUD_UPDATE":
       case "GET_OUTLINE":
       case "UPLOAD_SUBTITLE":
       case "CONFIRM_CORRECTION":

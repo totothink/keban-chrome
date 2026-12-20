@@ -371,7 +371,27 @@
     );
   }
 
-  async function generateContentFor(info) {
+  function sameCloudContent(cloud, sub, doc, ana) {
+    const eq = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+    const local = {
+      subtitle: sub?.items?.length ? { items: sub.items } : null,
+      document: doc?.segments?.length ? { segments: doc.segments, meta: doc.meta || {} } : null,
+      outline: ana?.nodes && !Array.isArray(ana.nodes) ? { nodes: ana.nodes } : null,
+    };
+    for (const type of ["subtitle", "document", "outline"]) {
+      const c = cloud?.[type]?.content || null;
+      const l = local[type];
+      if (!c && !l) continue;
+      if (!c || !l) return false;
+      if (type === "subtitle" && !eq(c.items, l.items)) return false;
+      if (type === "document" && (!eq(c.segments, l.segments) || !eq(c.meta || {}, l.meta))) return false;
+      if (type === "outline" && !eq(c.nodes, l.nodes)) return false;
+    }
+    return true;
+  }
+
+  // D8：文稿单独落库（重生成前先存整组上一版，由 savePrevious 在已有内容时生效）
+  async function generateDocumentFor(info) {
     const key = videoKey(info);
     const sub = await loadSubtitleForGeneration(info);
     const cfg = await window.kebanLLM.getConfig();
@@ -395,7 +415,6 @@
       const idx = segId ? window.kebanPipeline.segmentRawIndex(sub.items, segId) : -1;
       return { ...u, status: u.status || "pending", time: idx >= 0 ? sub.items[idx].t : null };
     });
-    const outline = await window.kebanPipeline.generateOutline(info.part, segments, info.title);
     const now = Date.now();
     const changed = applied.records.length > 0;
     const subtitleRevision = changed || !sub.record ? now : sub.record.version;
@@ -403,7 +422,8 @@
     const promptVersion = window.kebanPrompts.PROMPT_VERSION;
     const qualityStatus = sub.record?.qualityStatus || "ready";
     const basedOnUnconfirmed = qualityStatus === "suspect" || qualityStatus === "need_retranscribe";
-    await window.kebanDB.saveGeneration(key, {
+    await window.kebanDB.savePrevious(key);
+    await window.kebanDB.saveDocumentGeneration(key, {
       subtitle: {
         version: subtitleRevision,
         source: sub.source,
@@ -424,17 +444,6 @@
           based_on_unconfirmed_subtitle: basedOnUnconfirmed,
         },
       },
-      outline: {
-        nodes: outline,
-        title: info.part,
-        meta: {
-          subtitle_revision: subtitleRevision,
-          prompt_version: promptVersion,
-          model,
-          created_at: now,
-          manually_edited: false,
-        },
-      },
       corrections: applied.records.map((r) => ({ ...r, createdAt: now })),
     });
     const mergedGlossary = mergeProposedGlossary(glossaryEntries, meta.discipline_context || []);
@@ -445,12 +454,36 @@
       subtitles: applied.items,
       source: sub.source,
       segments,
-      nodes: outline,
       corrections: await window.kebanDB.listCorrections(key),
       unresolved,
       glossary: mergedGlossary.entries,
       basedOnUnconfirmed,
+      hasPrevious: !!(await window.kebanDB.getPrevious(key)),
     };
+  }
+
+  // D8：纲要基于生成那一刻的当前文稿，单独落库；失败不影响已保存的文稿
+  async function generateOutlineFor(info, { snapshot = true } = {}) {
+    const key = videoKey(info);
+    const doc = await window.kebanDB.getDocument(key);
+    if (!doc?.segments?.length) throw new Error("需先生成精读文稿");
+    const cfg = await window.kebanLLM.getConfig();
+    const nodes = await window.kebanPipeline.generateOutline(info.part, doc.segments, info.title);
+    if (snapshot) await window.kebanDB.savePrevious(key);
+    await window.kebanDB.saveOutlineGeneration(key, {
+      outline: {
+        nodes,
+        title: info.part,
+        meta: {
+          subtitle_revision: doc.meta?.subtitle_revision ?? null,
+          prompt_version: window.kebanPrompts.PROMPT_VERSION,
+          model: cfg.model,
+          created_at: Date.now(),
+          manually_edited: false,
+        },
+      },
+    });
+    return { ok: true, nodes, hasPrevious: !!(await window.kebanDB.getPrevious(key)) };
   }
 
   async function saveGlossaryEntries(courseKey, entries) {
@@ -802,6 +835,7 @@
                   await window.kebanDB.saveSubtitle(key, sub.content.source || "cloud", items, !!cloud.fromPublic, info.part, !cloud.fromPublic, {
                     qualityStatus: "ready",
                     suspects: [],
+                    version: sub.version,
                   });
                 }
                 return sendResponse({
@@ -850,6 +884,7 @@
               manuallyEdited: !!(doc.meta?.manually_edited || doc.meta?.manually_edited_title || doc.meta?.manually_edited_body),
               corrections: await window.kebanDB.listCorrections(key),
               unresolved: withUnresolvedUids(doc.meta?.unresolved_items || []),
+              hasPrevious: !!(await window.kebanDB.getPrevious(key)),
             });
           }
           if (window.kebanCloud) {
@@ -858,7 +893,15 @@
             const segments = (d?.content && d.content.segments) || [];
             if (segments.length) {
               if (window.kebanDB) {
-                await window.kebanDB.saveDocument(key, segments, (d.content && d.content.meta) || {}, !!cloud.fromPublic, info.part, !cloud.fromPublic);
+                await window.kebanDB.saveDocument(
+                  key,
+                  segments,
+                  (d.content && d.content.meta) || {},
+                  !!cloud.fromPublic,
+                  info.part,
+                  !cloud.fromPublic,
+                  { version: d.version },
+                );
               }
               return sendResponse({
                 ok: true,
@@ -872,10 +915,11 @@
                 ),
                 corrections: [],
                 unresolved: withUnresolvedUids((d.content && d.content.meta && d.content.meta.unresolved_items) || []),
+                hasPrevious: false,
               });
             }
           }
-          return sendResponse({ ok: true, segments: null, corrections: [], unresolved: [] });
+          return sendResponse({ ok: true, segments: null, corrections: [], unresolved: [], hasPrevious: false });
         }
         case "GET_OUTLINE": {
           const info = await getPageInfo();
@@ -890,6 +934,7 @@
               fromPublic: !!a.fromPublic,
               stale: a.status === "stale",
               manuallyEdited: !!(a.meta && a.meta.manually_edited),
+              hasPrevious: !!(await window.kebanDB.getPrevious(key)),
             });
           }
           if (window.kebanCloud) {
@@ -897,20 +942,107 @@
             const o = cloud?.ok && cloud.contents.outline;
             const nodes = o?.content && o.content.nodes;
             if (nodes && !Array.isArray(nodes)) {
-              if (window.kebanDB) await window.kebanDB.saveAnalysis(key, nodes, !!cloud.fromPublic, info.part, !cloud.fromPublic);
-              return sendResponse({ ok: true, nodes, fromPublic: !!cloud.fromPublic, manuallyEdited: false });
+              if (window.kebanDB) {
+                await window.kebanDB.saveAnalysis(key, nodes, !!cloud.fromPublic, info.part, !cloud.fromPublic, null, o.version);
+              }
+              return sendResponse({ ok: true, nodes, fromPublic: !!cloud.fromPublic, manuallyEdited: false, hasPrevious: false });
             }
           }
-          return sendResponse({ ok: true, nodes: null });
+          return sendResponse({ ok: true, nodes: null, hasPrevious: false });
         }
-        case "GENERATE_CONTENT": {
+        case "GENERATE_DOCUMENT": {
           const info = await getPageInfo();
           if (!info.ok) return sendResponse(info);
           try {
-            return sendResponse(await generateContentFor(info));
+            return sendResponse(await generateDocumentFor(info));
           } catch (e) {
             return sendResponse({ ok: false, error: "生成失败: " + e.message });
           }
+        }
+        case "GENERATE_OUTLINE": {
+          const info = await getPageInfo();
+          if (!info.ok) return sendResponse(info);
+          try {
+            return sendResponse(await generateOutlineFor(info, { snapshot: msg.snapshot !== false }));
+          } catch (e) {
+            return sendResponse({ ok: false, error: "生成失败: " + e.message });
+          }
+        }
+        case "RESTORE_PREVIOUS": {
+          const info = await getPageInfo();
+          if (!info.ok) return sendResponse(info);
+          const snap = await window.kebanDB.restorePrevious(videoKey(info));
+          if (!snap) return sendResponse({ ok: false, error: "没有可恢复的上一版" });
+          subsCache = null;
+          return sendResponse({ ok: true });
+        }
+        case "CHECK_CLOUD_UPDATE": {
+          const info = await getPageInfo();
+          if (!info.ok) return sendResponse(info);
+          const key = videoKey(info);
+          if (!window.kebanCloud || !window.kebanDB) return sendResponse({ ok: false });
+          const priv = await window.kebanCloud.cloudApi("GET", `/keban/videos/${info.bvid}/${info.cid}`, null, true);
+          if (!priv?.ok || priv.status !== 200) return sendResponse({ ok: false, status: priv?.status });
+          const cloud = priv.data?.contents || {};
+          const cloudMax = Math.max(0, ...Object.values(cloud).map((c) => Number(c?.version) || 0));
+          if (!cloudMax) return sendResponse({ ok: true, cloudNewer: false, localUnsynced: false });
+          const [sub, doc, ana] = await Promise.all([
+            window.kebanDB.getSubtitle(key),
+            window.kebanDB.getDocument(key),
+            window.kebanDB.getAnalysis(key),
+          ]);
+          const localMax = Math.max(
+            0,
+            sub?.items?.length ? Number(sub.version) || 0 : 0,
+            doc?.segments?.length ? Number(doc.version) || 0 : 0,
+            ana?.nodes && !Array.isArray(ana.nodes) ? Number(ana.version) || 0 : 0,
+          );
+          if (cloudMax > localMax && sameCloudContent(cloud, sub, doc, ana)) {
+            return sendResponse({ ok: true, cloudNewer: false, localUnsynced: false, cloudMax, localMax });
+          }
+          const { [DIRTY_KEY]: dirty = [] } = await chrome.storage.local.get(DIRTY_KEY);
+          const localUnsynced = dirty.includes(key) || localMax > cloudMax;
+          return sendResponse({ ok: true, cloudNewer: cloudMax > localMax, localUnsynced, cloudMax, localMax });
+        }
+        case "APPLY_CLOUD_UPDATE": {
+          const info = await getPageInfo();
+          if (!info.ok) return sendResponse(info);
+          const key = videoKey(info);
+          if (!window.kebanCloud || !window.kebanDB) return sendResponse({ ok: false, error: "云端不可用" });
+          const priv = await window.kebanCloud.cloudApi("GET", `/keban/videos/${info.bvid}/${info.cid}`, null, true);
+          if (!priv?.ok || priv.status !== 200) return sendResponse({ ok: false, error: "云端读取失败" });
+          const cloud = priv.data?.contents || {};
+          if (!Object.keys(cloud).length) return sendResponse({ ok: false, error: "云端无内容" });
+          await window.kebanDB.savePrevious(key);
+          if (cloud.subtitle?.content?.items?.length) {
+            await window.kebanDB.saveSubtitle(
+              key,
+              cloud.subtitle.content.source || "cloud",
+              cloud.subtitle.content.items,
+              false,
+              info.part,
+              true,
+              { qualityStatus: "ready", suspects: [], version: cloud.subtitle.version },
+            );
+          }
+          if (cloud.document?.content?.segments?.length) {
+            await window.kebanDB.saveDocument(
+              key,
+              cloud.document.content.segments,
+              cloud.document.content.meta || {},
+              false,
+              info.part,
+              true,
+              { version: cloud.document.version },
+            );
+          }
+          const nodes = cloud.outline?.content?.nodes;
+          if (nodes && !Array.isArray(nodes)) {
+            await window.kebanDB.saveAnalysis(key, nodes, false, info.part, true, null, cloud.outline.version);
+          }
+          await removeDirty(key);
+          subsCache = cloud.subtitle?.content?.items || null;
+          return sendResponse({ ok: true });
         }
         case "CONFIRM_CORRECTION": {
           try {
@@ -1103,8 +1235,10 @@
     if (ana?.nodes) contents.outline = { nodes: ana.nodes };
     if (!Object.keys(contents).length) return { ok: true };
     const title = sub?.title || doc?.title || ana?.title || null;
+    // 最后改动时间 = 三类内容版本的最大值；上传后云端按同一时间戳比较早晚（D10）
+    const version = Math.max(sub?.version || 0, doc?.version || 0, ana?.version || 0) || Date.now();
     const r = await window.kebanCloud.cloudApi("POST", `/keban/videos/${bvid}/${cid}`, {
-      version: Date.now(),
+      version,
       title,
       page,
       series_id: meta?.seriesId || null,
@@ -1112,7 +1246,6 @@
       sort_order: meta?.sortOrder ?? null,
       cover_url: meta?.cover || null,
       contents,
-      confirm: true,
     });
     if (!(r?.ok && r.status === 200)) return { ok: false, unauthorized: r?.ok && r.status === 401 };
     const progress = await window.kebanDB.getProgress(key);

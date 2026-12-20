@@ -2,7 +2,7 @@
 // 运行于 content script（页面 origin），sidepanel 通过消息访问
 (() => {
   const DB_NAME = "keban";
-  const DB_VERSION = 5; // v5: progress 阅读进度 store
+  const DB_VERSION = 6; // v6: previous 上一版 store
   const STORES = {
     subtitles: "subtitles",
     video_documents: "video_documents",
@@ -31,6 +31,9 @@
         }
         if (!db.objectStoreNames.contains("progress")) {
           db.createObjectStore("progress", { keyPath: "videoKey" });
+        }
+        if (!db.objectStoreNames.contains("previous")) {
+          db.createObjectStore("previous", { keyPath: "videoKey" });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -65,8 +68,18 @@
       const cur = req.result;
       const base = cur ? { ...cur } : { createdAt: Date.now() };
       const row = { ...base, ...data, entityKey, isLatest: 1, updatedAt: Date.now() };
+      if (data.version === undefined) row.version = Date.now();
       if (cur) row.id = cur.id;
       st.put(row);
+    };
+  }
+
+  function queueDeleteLatest(st, entityKey) {
+    const idx = st.index("latest");
+    const req = idx.get(IDBKeyRange.only([entityKey, 1]));
+    req.onsuccess = () => {
+      const cur = req.result;
+      if (cur) st.delete(cur.id);
     };
   }
 
@@ -142,11 +155,11 @@
     if (!fromCloud) notify(videoKey);
   }
 
-  async function saveDocument(videoKey, segments, meta, fromPublic = false, title = null, fromCloud = false) {
+  async function saveDocument(videoKey, segments, meta, fromPublic = false, title = null, fromCloud = false, extra = {}) {
     const db = await open();
     const t = db.transaction(STORES.video_documents, "readwrite");
     queueLatestPut(t.objectStore(STORES.video_documents), videoKey, {
-      version: Date.now(),
+      version: extra.version || Date.now(),
       segments,
       meta: meta || {},
       fromPublic,
@@ -158,11 +171,11 @@
     if (!fromCloud) notify(videoKey);
   }
 
-  async function saveAnalysis(videoKey, structure, fromPublic = false, title = null, fromCloud = false, meta = null) {
+  async function saveAnalysis(videoKey, structure, fromPublic = false, title = null, fromCloud = false, meta = null, version = null) {
     const db = await open();
     const t = db.transaction(STORES.video_analysis, "readwrite");
     queueLatestPut(t.objectStore(STORES.video_analysis), videoKey, {
-      version: Date.now(),
+      version: version || Date.now(),
       nodes: structure,
       meta: meta || {},
       fromPublic,
@@ -238,7 +251,8 @@
     await txDone(t);
   }
 
-  async function saveGeneration(videoKey, { subtitle, document, outline, corrections = [] }) {
+  // D8：文稿先落库，纲要另走 saveOutlineGeneration（两步各自落库）
+  async function saveDocumentGeneration(videoKey, { subtitle, document, corrections = [] }) {
     const db = await open();
     const names = [STORES.subtitles, STORES.video_documents, STORES.video_analysis, "corrections"];
     const t = db.transaction(names, "readwrite");
@@ -260,19 +274,93 @@
       fromCloud: false,
       status: "ready",
     });
-    queueLatestPut(t.objectStore(STORES.video_analysis), videoKey, {
-      version: now,
-      nodes: outline.nodes,
-      meta: outline.meta || {},
-      fromPublic: false,
-      title: outline.title || subtitle.title || null,
-      fromCloud: false,
-      status: "ready",
-    });
+    queueMarkStale(t.objectStore(STORES.video_analysis), videoKey);
     const corrStore = t.objectStore("corrections");
     for (const c of corrections) corrStore.add({ ...c, videoKey, createdAt: c.createdAt || now });
     await txDone(t);
     notify(videoKey);
+  }
+
+  async function saveOutlineGeneration(videoKey, { outline }) {
+    const db = await open();
+    const t = db.transaction(STORES.video_analysis, "readwrite");
+    queueLatestPut(t.objectStore(STORES.video_analysis), videoKey, {
+      version: Date.now(),
+      nodes: outline.nodes,
+      meta: outline.meta || {},
+      fromPublic: false,
+      title: outline.title || null,
+      fromCloud: false,
+      status: "ready",
+    });
+    await txDone(t);
+    notify(videoKey);
+  }
+
+  // D9：上一版整组快照（只留一份，新的覆盖旧的）
+  async function savePrevious(videoKey) {
+    const doc = await getDocument(videoKey);
+    const outline = await getAnalysis(videoKey);
+    const hasDoc = !!(doc && Array.isArray(doc.segments) && doc.segments.length);
+    const hasOutline = !!(outline && outline.nodes && !Array.isArray(outline.nodes));
+    if (!hasDoc && !hasOutline) return false;
+    const snap = { videoKey, saved_at: Date.now() };
+    if (hasDoc) {
+      snap.document = { segments: doc.segments, meta: doc.meta || {}, title: doc.title || null, fromPublic: !!doc.fromPublic };
+    }
+    if (hasOutline) {
+      snap.outline = { nodes: outline.nodes, meta: outline.meta || {}, title: outline.title || null, fromPublic: !!outline.fromPublic };
+    }
+    const db = await open();
+    const t = db.transaction("previous", "readwrite");
+    t.objectStore("previous").put(snap);
+    await txDone(t);
+    return true;
+  }
+
+  async function getPrevious(videoKey) {
+    const db = await open();
+    const t = db.transaction("previous", "readonly");
+    return (await reqResult(t.objectStore("previous").get(videoKey))) || null;
+  }
+
+  async function restorePrevious(videoKey) {
+    const snap = await getPrevious(videoKey);
+    if (!snap) return null;
+    const db = await open();
+    const names = [STORES.video_documents, STORES.video_analysis, "previous"];
+    const t = db.transaction(names, "readwrite");
+    const now = Date.now();
+    if (snap.document) {
+      queueLatestPut(t.objectStore(STORES.video_documents), videoKey, {
+        version: now,
+        segments: snap.document.segments,
+        meta: snap.document.meta || {},
+        title: snap.document.title || null,
+        fromPublic: !!snap.document.fromPublic,
+        fromCloud: false,
+        status: "ready",
+      });
+    } else {
+      queueDeleteLatest(t.objectStore(STORES.video_documents), videoKey);
+    }
+    if (snap.outline) {
+      queueLatestPut(t.objectStore(STORES.video_analysis), videoKey, {
+        version: now,
+        nodes: snap.outline.nodes,
+        meta: snap.outline.meta || {},
+        title: snap.outline.title || null,
+        fromPublic: !!snap.outline.fromPublic,
+        fromCloud: false,
+        status: "ready",
+      });
+    } else {
+      queueDeleteLatest(t.objectStore(STORES.video_analysis), videoKey);
+    }
+    t.objectStore("previous").delete(videoKey);
+    await txDone(t);
+    notify(videoKey);
+    return { document: snap.document || null, outline: snap.outline || null };
   }
 
   async function listCorrections(videoKey) {
@@ -428,7 +516,11 @@
     saveGlossary,
     saveAnalysis,
     getAnalysis,
-    saveGeneration,
+    saveDocumentGeneration,
+    saveOutlineGeneration,
+    savePrevious,
+    getPrevious,
+    restorePrevious,
     listCorrections,
     getCorrection,
     updateCorrection,
