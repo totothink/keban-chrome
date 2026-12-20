@@ -362,7 +362,7 @@
           const open = docExpanded[i] === true;
           return `
         <div class="doc-line${open ? " expanded" : ""}${i === docActiveIdx ? " active" : ""}" data-doc-idx="${i}">
-          <div class="doc-title">${d.title} <button class="watch" data-dt="${d.start}" type="button">观看</button> <button class="watch" data-edit-body="${i}" type="button">改正文</button> <button class="watch" data-edit-title="${i}" type="button">改标题</button> <button class="watch" data-doc-toggle="${i}" type="button">${open ? "收起" : "展开"}</button></div>
+          <div class="doc-title">${d.title} <button class="watch" data-dt="${d.start}" type="button">观看</button> <button class="watch" data-edit-doc="${i}" type="button">编辑</button> <button class="watch" data-doc-toggle="${i}" type="button">${open ? "收起" : "展开"}</button></div>
           <div class="card-meta">${fmt(d.start)}–${fmt(d.end)}</div>
           <div class="card-body doc-body">${d.body || d.content}</div>
         </div>`;
@@ -1011,35 +1011,36 @@
   function openEditModal(state) {
     editState = state;
     el("editCandidates").innerHTML = "";
-    el("editInput").style.display = "none";
-    el("editInput2").style.display = "none";
+    el("editField1").style.display = "none";
+    el("editField2").style.display = "none";
+    el("editLabel1").textContent = "";
+    el("editLabel2").textContent = "";
+    el("editInput").placeholder = "";
+    el("editInput2").placeholder = "";
+    el("editInput").rows = 3;
     el("editSave").style.display = "none";
     el("editMeta").textContent = "";
     el("editTitle").textContent = "";
-    el("editInput").placeholder = "";
-    el("editInput").rows = 3;
     if (state.mode === "sub") {
       const s = subs[state.index];
       if (!s) return;
       el("editTitle").textContent = "修改字幕";
       el("editMeta").textContent = fmt(s.t);
-      el("editInput").style.display = "";
+      el("editField1").style.display = "";
       el("editInput").value = s.text;
       el("editSave").style.display = "";
-    } else if (state.mode === "title") {
+    } else if (state.mode === "doc") {
       const d = docSegments && docSegments[state.index];
       if (!d) return;
-      el("editTitle").textContent = "修改段落标题";
-      el("editMeta").textContent = `${fmt(d.start)}–${fmt(d.end)}`;
-      el("editInput").style.display = "";
-      el("editInput").value = d.title || "";
-      el("editSave").style.display = "";
-    } else if (state.mode === "body") {
-      const d = docSegments && docSegments[state.index];
-      if (!d) return;
-      el("editTitle").textContent = "修改文稿正文";
+      el("editTitle").textContent = "编辑段落";
       el("editMeta").textContent = `${fmt(d.start)}–${fmt(d.end)} · 仅修改你的个人文稿，不改字幕`;
-      el("editInput").style.display = "";
+      el("editField2").style.display = "";
+      el("editLabel2").textContent = "段落标题";
+      el("editInput2").placeholder = "段落标题";
+      el("editInput2").value = d.title || "";
+      el("editField1").style.display = "";
+      el("editLabel1").textContent = "正文";
+      el("editInput").placeholder = "段落正文";
       el("editInput").rows = 10;
       el("editInput").value = d.content || d.body || "";
       el("editSave").style.display = "";
@@ -1048,10 +1049,13 @@
       if (state.id && !entry) return;
       el("editTitle").textContent = state.id ? "编辑术语" : "添加术语";
       el("editMeta").textContent = "仅保存到你的个人课程术语表，不会修改公共术语表";
-      el("editInput").style.display = "";
+      el("editField1").style.display = "";
+      el("editLabel1").textContent = "术语";
       el("editInput").placeholder = "术语";
       el("editInput").value = entry ? entry.term || "" : "";
-      el("editInput2").style.display = "";
+      el("editField2").style.display = "";
+      el("editLabel2").textContent = "解释（可选）";
+      el("editInput2").placeholder = "解释（可选）";
       el("editInput2").value = entry ? entry.explanation || "" : "";
       el("editSave").style.display = "";
     } else if (state.mode === "candidates") {
@@ -1070,10 +1074,10 @@
         '<div class="corr-reason">该错误可能来自文稿生成而非字幕。</div><button class="btn" data-regen-content type="button" style="margin-top:8px">重新生成文稿与纲要</button>';
     }
     el("editMask").style.display = "flex";
-    if (state.mode === "sub" || state.mode === "title") {
-      el("editInput").focus();
-      el("editInput").select();
-    } else if (state.mode === "glossary") {
+    if (state.mode === "doc") {
+      el("editInput2").focus();
+      el("editInput2").select();
+    } else if (state.mode === "sub" || state.mode === "glossary") {
       el("editInput").focus();
       el("editInput").select();
     }
@@ -1086,16 +1090,16 @@
 
   async function saveEditModal() {
     if (!editState) return;
-    const text = el("editInput").value.trim();
     if (editState.mode === "glossary") {
-      if (!text) {
+      const term = el("editInput").value.trim();
+      if (!term) {
         el("status").textContent = "术语不能为空";
         return;
       }
       const r = await send({
         type: "SAVE_GLOSSARY_TERM",
         id: editState.id || null,
-        term: text,
+        term,
         explanation: el("editInput2").value.trim(),
       });
       if (r?.ok) {
@@ -1108,9 +1112,32 @@
       }
       return;
     }
+    if (editState.mode === "doc") {
+      const title = el("editInput2").value.trim();
+      const content = el("editInput").value.trim();
+      if (!title) {
+        el("status").textContent = "段落标题不能为空";
+        return;
+      }
+      if (!content) {
+        el("status").textContent = "文稿正文不能为空";
+        return;
+      }
+      const r = await send({ type: "EDIT_DOC", index: editState.index, title, content });
+      if (r?.ok) {
+        if (Array.isArray(r.segments)) docSegments = r.segments;
+        docManuallyEdited = true;
+        closeEditModal();
+        el("status").textContent = "文稿段落已保存";
+        render();
+      } else {
+        el("status").textContent = (r && r.error) || "保存失败";
+      }
+      return;
+    }
+    const text = el("editInput").value.trim();
     if (!text) {
-      el("status").textContent =
-        editState.mode === "sub" ? "字幕内容不能为空" : editState.mode === "body" ? "文稿正文不能为空" : "段落标题不能为空";
+      el("status").textContent = "字幕内容不能为空";
       return;
     }
     if (editState.mode === "sub") {
@@ -1123,28 +1150,6 @@
         outlineStale = !!outlineNodes;
         closeEditModal();
         el("status").textContent = docStale || outlineStale ? "字幕已修改，文稿/纲要待重新生成" : "字幕已修改";
-        render();
-      } else {
-        el("status").textContent = (r && r.error) || "保存失败";
-      }
-    } else if (editState.mode === "title") {
-      const r = await send({ type: "EDIT_DOC_TITLE", index: editState.index, title: text });
-      if (r?.ok) {
-        if (Array.isArray(r.segments)) docSegments = r.segments;
-        docManuallyEdited = true;
-        closeEditModal();
-        el("status").textContent = "段落标题已保存";
-        render();
-      } else {
-        el("status").textContent = (r && r.error) || "保存失败";
-      }
-    } else if (editState.mode === "body") {
-      const r = await send({ type: "EDIT_DOC_BODY", index: editState.index, content: text });
-      if (r?.ok) {
-        if (Array.isArray(r.segments)) docSegments = r.segments;
-        docManuallyEdited = true;
-        closeEditModal();
-        el("status").textContent = "文稿正文已保存";
         render();
       } else {
         el("status").textContent = (r && r.error) || "保存失败";
@@ -1379,14 +1384,9 @@
       openEditModal({ mode: "sub", index: Number(editSubBtn.dataset.editSub) });
       return;
     }
-    const editTitleBtn = e.target.closest("[data-edit-title]");
-    if (editTitleBtn) {
-      openEditModal({ mode: "title", index: Number(editTitleBtn.dataset.editTitle) });
-      return;
-    }
-    const editBodyBtn = e.target.closest("[data-edit-body]");
-    if (editBodyBtn) {
-      openEditModal({ mode: "body", index: Number(editBodyBtn.dataset.editBody) });
+    const editDocBtn = e.target.closest("[data-edit-doc]");
+    if (editDocBtn) {
+      openEditModal({ mode: "doc", index: Number(editDocBtn.dataset.editDoc) });
       return;
     }
     const pickSubBtn = e.target.closest("[data-pick-sub]");
@@ -1519,7 +1519,7 @@
     if (!docSel) return;
     const idx = docSel.docIdx;
     el("docSelBar").style.display = "none";
-    openEditModal({ mode: "body", index: idx });
+    openEditModal({ mode: "doc", index: idx });
   });
   el("docSelSub").addEventListener("mousedown", (e) => e.preventDefault());
   el("docSelSub").addEventListener("click", (e) => {

@@ -81,6 +81,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case "FIND_SUBTITLE_LINES":
       case "EDIT_DOC_TITLE":
       case "EDIT_DOC_BODY":
+      case "EDIT_DOC":
       case "SAVE_OUTLINE":
       case "GET_GLOSSARY":
       case "CONFIRM_GLOSSARY_TERM":

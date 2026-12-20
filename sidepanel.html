@@ -469,6 +469,22 @@
       .outline-input:focus {
         border-color: #257de0;
       }
+      .edit-field {
+        display: flex;
+        flex-direction: column;
+      }
+      .edit-label {
+        font-size: 11px;
+        color: #5c6270;
+        margin-top: 8px;
+      }
+      .doc-line [data-edit-doc] {
+        visibility: hidden;
+      }
+      .doc-line:hover [data-edit-doc],
+      .doc-line:focus-within [data-edit-doc] {
+        visibility: visible;
+      }
       .edit-candidates {
         margin-top: 8px;
         max-height: 220px;
@@ -747,8 +763,14 @@
         <div class="confirm-title" id="editTitle"></div>
         <div class="confirm-text" id="editMeta"></div>
         <div class="edit-candidates" id="editCandidates"></div>
-        <textarea class="edit-input" id="editInput" rows="3"></textarea>
-        <input class="edit-input" id="editInput2" style="display: none" placeholder="解释（可选）" />
+        <div class="edit-field" id="editField1">
+          <div class="edit-label" id="editLabel1"></div>
+          <textarea class="edit-input" id="editInput" rows="3"></textarea>
+        </div>
+        <div class="edit-field" id="editField2" style="display: none">
+          <div class="edit-label" id="editLabel2"></div>
+          <input class="edit-input" id="editInput2" />
+        </div>
         <div class="confirm-actions">
           <button class="btn" id="editCancel" type="button">取消</button>
           <button class="acc-submit" id="editSave" type="button" style="width: auto; padding: 4px 14px; font-size: 12px">保存</button>

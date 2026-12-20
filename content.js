@@ -659,6 +659,27 @@
     return { ok: true, segments, manuallyEdited: true };
   }
 
+  async function editDocParagraph(index, title, content) {
+    const info = await getPageInfo();
+    if (!info.ok) throw new Error(info.error || "未识别视频");
+    const key = videoKey(info);
+    const doc = await window.kebanDB.getDocument(key);
+    if (!doc?.segments?.[index]) throw new Error("文稿段落不存在");
+    const nextTitle = String(title || "").trim();
+    const nextContent = String(content || "").trim();
+    if (!nextTitle) throw new Error("段落标题不能为空");
+    if (!nextContent) throw new Error("文稿正文不能为空");
+    const segments = doc.segments.map((s, i) => {
+      if (i !== index) return s;
+      const next = { ...s, title: nextTitle, content: nextContent };
+      delete next.body;
+      return next;
+    });
+    const meta = { ...(doc.meta || {}), manually_edited_title: true, manually_edited_body: true };
+    await window.kebanDB.updateDocument(key, { segments, meta });
+    return { ok: true, segments, manuallyEdited: true };
+  }
+
   async function editDocBody(index, content) {
     const info = await getPageInfo();
     if (!info.ok) throw new Error(info.error || "未识别视频");
@@ -914,6 +935,13 @@
         case "EDIT_DOC_TITLE": {
           try {
             return sendResponse(await editDocTitle(msg.index, msg.title));
+          } catch (e) {
+            return sendResponse({ ok: false, error: e.message });
+          }
+        }
+        case "EDIT_DOC": {
+          try {
+            return sendResponse(await editDocParagraph(msg.index, msg.title, msg.content));
           } catch (e) {
             return sendResponse({ ok: false, error: e.message });
           }
