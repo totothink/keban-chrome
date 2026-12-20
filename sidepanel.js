@@ -362,7 +362,7 @@
           const open = docExpanded[i] === true;
           return `
         <div class="doc-line${open ? " expanded" : ""}${i === docActiveIdx ? " active" : ""}" data-doc-idx="${i}">
-          <div class="doc-title">${d.title} <button class="watch" data-dt="${d.start}" type="button">观看</button> <button class="watch" data-edit-doc="${i}" type="button">编辑</button> <button class="watch" data-doc-toggle="${i}" type="button">${open ? "收起" : "展开"}</button></div>
+          <div class="doc-title">${d.title} <button class="watch" data-dt="${d.start}" type="button">观看</button> <button class="watch" data-doc-toggle="${i}" type="button">${open ? "收起" : "展开"}</button> <button class="watch" data-edit-doc="${i}" type="button">编辑</button></div>
           <div class="card-meta">${fmt(d.start)}–${fmt(d.end)}</div>
           <div class="card-body doc-body">${d.body || d.content}</div>
         </div>`;
