@@ -41,6 +41,7 @@
         "prompts.js",
         "pipeline.js",
         "cloud.js",
+        "bili.js",
         "content.js"
       ],
       "run_at": "document_idle"

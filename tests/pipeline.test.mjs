@@ -145,12 +145,8 @@ win.kebanLLM.chat = REAL
     };
 
 // ---------- 测试数据 ----------
-const INPUT = path.join(__dirname, "..", "..", "pipeline_output", "01_1.1 课程简介（一）_中文_clean.txt");
-const items = [];
-for (const line of fs.readFileSync(INPUT, "utf8").split("\n")) {
-  const m = line.match(/^\[(\d+):(\d+)\]\s*(.+)/);
-  if (m) items.push({ t: +m[1] * 60 + +m[2], text: m[3] });
-}
+// 自包含测试字幕，不依赖仓库外的本地 fixture
+const items = Array.from({ length: 40 }, (_, i) => ({ t: i * 3, text: `第 ${i + 1} 句测试字幕内容` }));
 const bigItems = Array.from({ length: 600 }, (_, i) => ({ t: i, text: "这是用来触发分块调用的句子内容，".repeat(3) })); // ~12000 字
 const bigArticle = Array.from({ length: 80 }, (_, i) => ({
   paragraph_id: "p" + String(i + 1).padStart(3, "0"),

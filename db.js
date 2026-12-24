@@ -195,6 +195,19 @@
     notify(videoKey);
   }
 
+  // 用户忽略「字幕已改」提示：记下当前字幕 version，仅本地、不上云
+  async function ignoreDocumentStale(videoKey, subtitleVersion) {
+    const db = await open();
+    const t = db.transaction(STORES.video_documents, "readwrite");
+    const st = t.objectStore(STORES.video_documents);
+    const req = st.index("latest").get(IDBKeyRange.only([videoKey, 1]));
+    req.onsuccess = () => {
+      const cur = req.result;
+      if (cur) st.put({ ...cur, staleIgnoredVersion: subtitleVersion });
+    };
+    await txDone(t);
+  }
+
   async function updateDocument(videoKey, patch) {
     const db = await open();
     const t = db.transaction(STORES.video_documents, "readwrite");
@@ -273,6 +286,7 @@
       title: document.title || subtitle.title || null,
       fromCloud: false,
       status: "ready",
+      staleIgnoredVersion: null,
     });
     queueMarkStale(t.objectStore(STORES.video_analysis), videoKey);
     const corrStore = t.objectStore("corrections");
@@ -514,6 +528,7 @@
     saveDocument,
     getDocument,
     updateDocumentMeta,
+    ignoreDocumentStale,
     updateDocument,
     updateSubtitleMeta,
     updateOutline,

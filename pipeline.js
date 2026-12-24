@@ -22,6 +22,37 @@
     return cleaned;
   }
 
+  // 单块超过 5 句时按 3-4 句重新分自然段；只插入空行，不改动文字
+  function reflowParagraphs(content) {
+    const SENT_RE = /.+?(?:[。！？!?…]+[”’」』）)》\]]*|$)/gs;
+    const blocks = [];
+    for (const raw of String(content || "").split("\n\n")) {
+      const block = raw.trim();
+      if (!block) continue;
+      const sents = [...block.matchAll(SENT_RE)].map((m) => m[0]).filter((s) => s.trim());
+      const n = sents.length;
+      if (n <= 5) {
+        blocks.push(block);
+        continue;
+      }
+      const k = Math.ceil(n / 4);
+      const base = Math.floor(n / k);
+      const rem = n % k;
+      let pos = 0;
+      for (let g = 0; g < k; g++) {
+        const size = base + (g < rem ? 1 : 0);
+        blocks.push(
+          sents
+            .slice(pos, pos + size)
+            .join("")
+            .trim(),
+        );
+        pos += size;
+      }
+    }
+    return blocks.join("\n\n");
+  }
+
   // ---------- segment 索引与时间反查：模型只引用 id，时间戳由程序计算 ----------
   function buildSegmentIndex(items) {
     return items.map((x, i) => ({ id: "s" + String(i + 1).padStart(4, "0"), t: x.t, text: x.text }));
@@ -231,7 +262,7 @@
         segments.push({
           paragraph_id: "p" + String(++n).padStart(3, "0"),
           title: p.title,
-          content: p.content,
+          content: reflowParagraphs(p.content),
           source_segment_ids: p.source_segment_ids,
           start: t ? t.start : 0,
           end: t ? t.end : 0,
@@ -563,7 +594,9 @@
       const line = lines[i].trim();
       const m = line.match(/^(\d{1,2}):(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[.,](\d{3})/);
       if (m) {
-        const start = +m[1] * 3600 + +m[2] * 60 + +m[3];
+        const sec = (h, mi, s, ms) => +h * 3600 + +mi * 60 + +s + +ms / 1000;
+        const start = Math.round(sec(m[1], m[2], m[3], m[4]) * 1000) / 1000;
+        const end = Math.round(sec(m[5], m[6], m[7], m[8]) * 1000) / 1000;
         i++;
         const texts = [];
         while (i < lines.length && lines[i].trim() !== "") {
@@ -572,7 +605,11 @@
           texts.push(t.replace(/<[^>]+>/g, "")); // 去 VTT 标签
           i++;
         }
-        if (texts.length) items.push({ t: start, text: texts.join("") });
+        if (texts.length) {
+          const item = { t: start, text: texts.join("") };
+          if (end > start) item.end = end;
+          items.push(item);
+        }
         continue;
       }
       i++;
@@ -582,6 +619,7 @@
 
   window.kebanPipeline = {
     cleanText,
+    reflowParagraphs,
     chunk,
     parseSubtitleText,
     buildSegmentIndex,

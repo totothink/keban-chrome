@@ -2,6 +2,16 @@
 (() => {
   let subsCache = null; // 当前视频字幕缓存（内部生成复用）
 
+  // 云端纲要内容统一为顶层 OutlineStructured；读取兼容旧的 { nodes: ... } 包装
+  function normalizeOutlineContent(content) {
+    if (!content || typeof content !== "object" || Array.isArray(content)) return null;
+    if (content.nodes !== undefined) {
+      return content.nodes && typeof content.nodes === "object" && !Array.isArray(content.nodes) ? content.nodes : null;
+    }
+    if ("argument_structure" in content || "one_sentence_summary" in content) return content;
+    return null;
+  }
+
   // ---------- 页面识别 ----------
   function pageBvid() {
     const m = location.pathname.match(/^\/video\/(BV[a-zA-Z0-9]{10})/);
@@ -37,6 +47,34 @@
     return viewCacheBvid === bvid ? viewCache : null;
   }
 
+  const seasonTitleCache = { seasonId: null, map: null };
+  // 合集内 episode 标题可能与 BV 当前标题不一致（UP 改过标题），用合集列表接口取每 BV 的真实标题
+  async function getSeasonTitleMap(season, mid) {
+    if (!season?.id || !mid) return null;
+    if (seasonTitleCache.seasonId === season.id && seasonTitleCache.map) return seasonTitleCache.map;
+    const map = {};
+    try {
+      for (let pageNum = 1; pageNum <= 20; pageNum++) {
+        const r = await biliFetch("https://api.bilibili.com/x/polymer/web-space/seasons_archives_list", {
+          mid,
+          season_id: season.id,
+          page_num: pageNum,
+          page_size: 30,
+        });
+        const archives = r?.data?.archives || [];
+        for (const a of archives) if (a?.bvid && a?.title) map[a.bvid] = a.title;
+        const total = Number(r?.data?.meta?.total) || 0;
+        if (!archives.length || archives.length < 30 || Object.keys(map).length >= total) break;
+      }
+    } catch {
+      /* 拉取失败时回退到合集 episode 标题 */
+    }
+    if (!Object.keys(map).length) return null;
+    seasonTitleCache.seasonId = season.id;
+    seasonTitleCache.map = map;
+    return map;
+  }
+
   async function getPageInfo() {
     const bvid = pageBvid();
     if (!bvid) return { ok: false, error: "非视频页" };
@@ -58,31 +96,15 @@
     const title = data.title || document.querySelector("h1")?.textContent?.trim() || document.title.split("_")[0] || bvid;
     // 自动归课元数据：合集（season:{id}）优先，其次多分P（multi:{bvid}）
     const season = data.ugc_season;
-    let seriesId = null;
-    let courseTitle = null;
-    let sortOrder = null;
-    let catalogEpisodes = [];
-    if (season && season.id) {
-      seriesId = `season:${season.id}`;
-      courseTitle = season.title || data.title || title;
-      const episodes = (season.sections || []).flatMap((sec) => sec.episodes || []);
-      const idx = episodes.findIndex(
-        (e) => (e.bvid && e.bvid === bvid) || (e.cid && String(e.cid) === String(cid)),
-      );
-      if (idx >= 0) sortOrder = idx;
-      catalogEpisodes = episodes
-        .map((e, i) => ({
-          bvid: e.bvid || null,
-          cid: e.cid != null ? String(e.cid) : null,
-          title: e.title || "",
-          order: i,
-        }))
-        .filter((e) => e.cid);
-    } else if (pages.length > 1) {
-      seriesId = `multi:${bvid}`;
-      courseTitle = data.title || title;
-      catalogEpisodes = pages.map((x, i) => ({ bvid, cid: String(x.cid), title: x.part || "", order: i }));
-    }
+    const seasonTitles = season?.id ? await getSeasonTitleMap(season, data.owner?.mid) : null;
+    const titleByBvid = season?.id ? { ...(seasonTitles || {}), [bvid]: title } : null;
+    const { seriesId, courseTitle, sortOrder, catalogEpisodes } = window.kebanBili.buildCourseMeta(
+      data,
+      bvid,
+      cid,
+      title,
+      titleByBvid,
+    );
     // 封面：合集封面优先，其次视频封面（B 站返回 http，统一转 https）
     const rawCover = season?.cover || data.pic || null;
     const cover = rawCover ? String(rawCover).replace(/^http:\/\//, "https://") : null;
@@ -227,7 +249,13 @@
     const json = await (await fetch(url)).json();
     const items = (Array.isArray(json) ? json : json.body || [])
       .filter((x) => x.content)
-      .map((x) => ({ t: Math.round(x.from), text: x.content }));
+      .map((x) => {
+        const t = Number(x.from);
+        const end = Number(x.to);
+        const item = { t, text: x.content };
+        if (Number.isFinite(t) && Number.isFinite(end) && end > t) item.end = end;
+        return item;
+      });
     return { ok: true, subtitles: items, source: "platform_ai" };
   }
 
@@ -412,7 +440,7 @@
     const local = {
       subtitle: sub?.items?.length ? { items: sub.items } : null,
       document: doc?.segments?.length ? { segments: doc.segments, meta: doc.meta || {} } : null,
-      outline: ana?.nodes && !Array.isArray(ana.nodes) ? { nodes: ana.nodes } : null,
+      outline: ana?.nodes && !Array.isArray(ana.nodes) ? ana.nodes : null,
     };
     for (const type of ["subtitle", "document", "outline"]) {
       const c = cloud?.[type]?.content || null;
@@ -421,7 +449,7 @@
       if (!c || !l) return false;
       if (type === "subtitle" && !eq(c.items, l.items)) return false;
       if (type === "document" && (!eq(c.segments, l.segments) || !eq(c.meta || {}, l.meta))) return false;
-      if (type === "outline" && !eq(c.nodes, l.nodes)) return false;
+      if (type === "outline" && !eq(normalizeOutlineContent(c), l)) return false;
     }
     return true;
   }
@@ -797,14 +825,25 @@
     return { ok: true, qualityStatus, suspects };
   }
 
-  async function dismissUnresolved(uid) {
+  async function ignoreDocStale() {
+    const info = await getPageInfo();
+    if (!info.ok) throw new Error(info.error || "未识别视频");
+    const key = videoKey(info);
+    const sub = await window.kebanDB.getSubtitle(key);
+    if (!sub?.version) throw new Error("字幕版本不存在");
+    await window.kebanDB.ignoreDocumentStale(key, sub.version);
+    return { ok: true };
+  }
+
+  async function resolveUnresolved(uid, status = "dismissed") {
+    const nextStatus = status === "resolved" ? "resolved" : "dismissed";
     const info = await getPageInfo();
     if (!info.ok) throw new Error(info.error || "未识别视频");
     const key = videoKey(info);
     const doc = await window.kebanDB.getDocument(key);
     if (!doc) throw new Error("文稿不存在");
     const list = withUnresolvedUids(doc.meta?.unresolved_items || []).map((u) =>
-      u.uid === uid ? { ...u, status: "dismissed" } : u,
+      u.uid === uid ? { ...u, status: nextStatus } : u,
     );
     const meta = { ...(doc.meta || {}), unresolved_items: list };
     await window.kebanDB.updateDocumentMeta(key, meta);
@@ -911,11 +950,14 @@
           const doc = window.kebanDB && (await window.kebanDB.getDocument(key));
           if (doc && doc.segments && doc.segments.length) {
             if (window.kebanDB) await window.kebanDB.backfillTitle(key, info.part);
+            const sub = window.kebanDB && (await window.kebanDB.getSubtitle(key));
             return sendResponse({
               ok: true,
               segments: doc.segments,
               fromPublic: !!doc.fromPublic,
               stale: doc.status === "stale",
+              staleIgnored:
+                doc.status === "stale" && doc.staleIgnoredVersion != null && doc.staleIgnoredVersion === sub?.version,
               basedOnUnconfirmed: !!doc.meta?.based_on_unconfirmed_subtitle,
               manuallyEdited: !!(doc.meta?.manually_edited || doc.meta?.manually_edited_title || doc.meta?.manually_edited_body),
               corrections: await window.kebanDB.listCorrections(key),
@@ -976,7 +1018,7 @@
           if (window.kebanCloud) {
             const cloud = await window.kebanCloud.fetchCloudContents(info.bvid, info.cid, ["outline"]);
             const o = cloud?.ok && cloud.contents.outline;
-            const nodes = o?.content && o.content.nodes;
+            const nodes = normalizeOutlineContent(o?.content);
             if (nodes && !Array.isArray(nodes)) {
               if (window.kebanDB) {
                 await window.kebanDB.saveAnalysis(key, nodes, !!cloud.fromPublic, info.part, !cloud.fromPublic, null, o.version);
@@ -1072,7 +1114,7 @@
               { version: cloud.document.version },
             );
           }
-          const nodes = cloud.outline?.content?.nodes;
+          const nodes = normalizeOutlineContent(cloud.outline?.content);
           if (nodes && !Array.isArray(nodes)) {
             await window.kebanDB.saveAnalysis(key, nodes, false, info.part, true, null, cloud.outline.version);
           }
@@ -1094,9 +1136,16 @@
             return sendResponse({ ok: false, error: e.message });
           }
         }
-        case "DISMISS_UNRESOLVED": {
+        case "RESOLVE_UNRESOLVED": {
           try {
-            return sendResponse(await dismissUnresolved(msg.uid));
+            return sendResponse(await resolveUnresolved(msg.uid, msg.status));
+          } catch (e) {
+            return sendResponse({ ok: false, error: e.message });
+          }
+        }
+        case "IGNORE_DOC_STALE": {
+          try {
+            return sendResponse(await ignoreDocStale());
           } catch (e) {
             return sendResponse({ ok: false, error: e.message });
           }
@@ -1268,7 +1317,7 @@
     const contents = {};
     if (sub?.items?.length) contents.subtitle = { items: sub.items, source: sub.source || "platform_ai" };
     if (doc?.segments?.length) contents.document = { segments: doc.segments, meta: doc.meta || {} };
-    if (ana?.nodes) contents.outline = { nodes: ana.nodes };
+    if (ana?.nodes && !Array.isArray(ana.nodes)) contents.outline = ana.nodes;
     if (!Object.keys(contents).length) return { ok: true };
     const title = sub?.title || doc?.title || ana?.title || null;
     // 最后改动时间 = 三类内容版本的最大值；上传后云端按同一时间戳比较早晚（D10）
@@ -1328,7 +1377,7 @@
               cid: String(x.cid),
               page: x.page,
               title: x.part,
-              order: String(x.cid) === String(pageInfo.cid) ? pageInfo.sortOrder : null,
+              order: window.kebanBili.pageOrder(pageInfo, x.cid),
               cover_url: pageInfo.cover || null,
             })),
             episodes: pageInfo.episodes || [],
@@ -1346,13 +1395,22 @@
         }
         let page = null;
         let meta = null;
+        const ep = window.kebanBili.episodeFor(pageInfo, bvid, cid);
         if (pageInfo && pageInfo.bvid === bvid) {
           const pg = (pageInfo.pages || []).find((x) => String(x.cid) === String(cid));
           page = pg?.page || (String(pageInfo.cid) === String(cid) ? pageInfo.page : null);
           meta = {
             seriesId: pageInfo.seriesId || null,
             courseTitle: pageInfo.courseTitle || null,
-            sortOrder: String(pageInfo.cid) === String(cid) ? pageInfo.sortOrder : null,
+            sortOrder: ep?.order ?? (String(pageInfo.cid) === String(cid) ? pageInfo.sortOrder : null),
+            cover: pageInfo.cover || null,
+          };
+        } else if (ep) {
+          page = ep.page ?? null;
+          meta = {
+            seriesId: pageInfo.seriesId,
+            courseTitle: pageInfo.courseTitle,
+            sortOrder: ep.order ?? null,
             cover: pageInfo.cover || null,
           };
         }

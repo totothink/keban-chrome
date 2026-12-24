@@ -80,7 +80,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case "UPLOAD_SUBTITLE":
       case "CONFIRM_CORRECTION":
       case "REJECT_CORRECTION":
-      case "DISMISS_UNRESOLVED":
+      case "RESOLVE_UNRESOLVED":
+      case "IGNORE_DOC_STALE":
       case "EDIT_SUBTITLE_LINE":
       case "FIND_SUBTITLE_LINES":
       case "EDIT_DOC_TITLE":

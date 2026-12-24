@@ -70,6 +70,7 @@ extension/
   prompts.js         提示词模板（修改提示词只动这里，勿改 pipeline.js）
   pipeline.js        内容管线（清洗 → 精读文稿 → 核心纲要，程序侧控制）
   cloud.js           云端读取（三级链：本地 → 云端私人 → 云端公开）
+  bili.js            B 站课程目录映射（单 BV 多 P / 合集单 P BV / 合集多 P BV）
   content.js         content script（页面识别、字幕获取、消息处理、自动同步）
   sidepanel.html/js  Side Panel UI（C 场景模式 / A 布局）
   background.js      service worker 消息路由
@@ -77,7 +78,7 @@ extension/
   tests/             node:test 测试套件（stub 契约测试 + 真实 LLM 集成）
 ```
 
-加载顺序：`db.js → llm.js → prompts.js → pipeline.js → cloud.js → content.js`（window 全局挂载，勿乱序）。
+加载顺序：`db.js → llm.js → prompts.js → pipeline.js → cloud.js → bili.js → content.js`（window 全局挂载，勿乱序）。
 
 ## 开发命令
 
@@ -107,7 +108,7 @@ IndexedDB `keban` 库（当前态，不保留历史版本）：
 
 | store             | 内容     | 结构                                                                                                                                                      |
 | ----------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `subtitles`       | 字幕     | `{items:[{t,text}], source, version}`                                                                                                                     |
+| `subtitles`       | 字幕     | `{items:[{t,end?,text}], source, version}`                                                                                                                     |
 | `video_documents` | 精读文稿 | `{segments:[{paragraph_id,title,content,source_segment_ids,start,end}], meta:{corrections_applied,unresolved_items,quality_report,prompt_version,model,subtitle_revision}, status}` |
 | `video_analysis`  | 核心纲要 | `{nodes:{one_sentence_summary,course_position,core_questions,argument_structure,key_concepts,key_judgments,misunderstanding_points,quality_report}, meta:{subtitle_revision,prompt_version,model,manually_edited}, status}` |
 | `corrections`     | 纠错账本 | `{videoKey, segmentId, before, after, originalText, correctedText, kind, origin, status(applied/confirmed/rejected), reason, time, createdAt}`                  |

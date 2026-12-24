@@ -10,6 +10,7 @@
   let docSegments = null;
   let outlineNodes = null;
   let docStale = false; // 字幕更新后文稿待重新生成
+  let docStaleIgnored = false; // 当前这版字幕的待更新提示已忽略
   let outlineStale = false; // 文稿重新生成后纲要未跟上
   let corrections = [];
   let unresolved = [];
@@ -47,6 +48,7 @@
   const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
   const cloudApi = (method, path, body, auth = true) =>
     chrome.runtime.sendMessage({ type: "KEBAN_API", method, path, body, auth });
+  const isOpenUnresolved = (u) => u.status !== "dismissed" && u.status !== "resolved";
 
   // ---------- 埋点：阅读时长 / 命中 / 时间戳点击 / 生成（免登录匿名上报，登录关联账号） ----------
   const EVENT_FLUSH_MS = 15000;
@@ -382,11 +384,12 @@
       docSegments = d?.ok && d.segments?.length ? d.segments : null;
       fromPublic.document = !!d?.fromPublic;
       docStale = !!d?.stale;
+      docStaleIgnored = !!d?.staleIgnored;
       docUnconfirmed = !!d?.basedOnUnconfirmed;
       docManuallyEdited = !!d?.manuallyEdited;
       hasPrevious = !!d?.hasPrevious;
       corrections = d?.ok && Array.isArray(d.corrections) ? d.corrections : [];
-      unresolved = d?.ok && Array.isArray(d.unresolved) ? d.unresolved.filter((u) => u.status !== "dismissed") : [];
+      unresolved = d?.ok && Array.isArray(d.unresolved) ? d.unresolved.filter(isOpenUnresolved) : [];
       const o = await send({ type: "GET_OUTLINE", bvid: info.bvid, cid: info.cid });
       outlineNodes = o?.ok && o.nodes && !Array.isArray(o.nodes) && o.nodes.argument_structure ? o.nodes : null;
       fromPublic.outline = !!o?.fromPublic;
@@ -439,6 +442,7 @@
       docSegments = null;
       outlineNodes = null;
       docStale = false;
+      docStaleIgnored = false;
       outlineStale = false;
       docUnconfirmed = false;
       docManuallyEdited = false;
@@ -539,9 +543,14 @@
     return s ? s.t : null;
   }
 
+  function seekVideoBtn(time) {
+    if (!Number.isFinite(time)) return "";
+    return `<button class="watch" data-seek-video="${time}" type="button">定位视频</button>`;
+  }
+
   function correctionsHtml() {
     const active = corrections.filter((c) => c.origin !== "user" && (c.status === "applied" || c.status === "confirmed"));
-    const unresolvedVisible = unresolved.filter((u) => u.status !== "dismissed");
+    const unresolvedVisible = unresolved.filter(isOpenUnresolved);
     if (!active.length && !unresolvedVisible.length) return "";
     const pending = active.filter((c) => c.status === "applied").length;
     const corrItems = active.map((c) => {
@@ -549,7 +558,7 @@
       const t = segTime(c.segmentId, c.time);
       const source = c.origin === "glossary" ? "术语表" : "模型";
       return `<div class="corr-item">
-        <div class="corr-line"><span class="corr-tag ${confirmed ? "ok" : "pending"}">${confirmed ? "已确认" : "待确认"}</span>${t !== null ? `<span class="corr-time">${fmt(t)}</span>` : ""}<span class="corr-source">${source}</span></div>
+        <div class="corr-line"><span class="corr-tag ${confirmed ? "ok" : "pending"}">${confirmed ? "已确认" : "待确认"}</span>${t !== null ? `<span class="corr-time">${fmt(t)}</span>` : ""}${seekVideoBtn(t)}<span class="corr-source">${source}</span></div>
         <div class="corr-text"><span class="corr-before">${escHtml(c.before)}</span> → <span class="corr-after">${escHtml(c.after)}</span></div>
         ${c.reason ? `<div class="corr-reason">${escHtml(c.reason)}</div>` : ""}
         <div class="corr-actions">${confirmed ? "" : `<button class="watch" data-confirm-corr="${c.id}" type="button">确认</button>`}<button class="watch" data-reject-corr="${c.id}" type="button">撤销</button></div>
@@ -558,10 +567,10 @@
     const unresolvedItems = unresolvedVisible.map((u) => {
       const t = segTime(u.source_segment_ids?.[0], u.time);
       return `<div class="corr-item">
-        <div class="corr-line"><span class="corr-tag unresolved">待核实</span>${t !== null ? `<span class="corr-time">${fmt(t)}</span>` : ""}</div>
+        <div class="corr-line"><span class="corr-tag unresolved">待核实</span>${t !== null ? `<span class="corr-time">${fmt(t)}</span>` : ""}${seekVideoBtn(t)}</div>
         <div class="corr-text">${escHtml(u.original_text)}</div>
         ${u.reason ? `<div class="corr-reason">${escHtml(u.reason)}</div>` : ""}
-        <div class="corr-actions"><button class="watch" data-dismiss-unresolved="${escHtml(u.uid)}" type="button">保留原样</button></div>
+        <div class="corr-actions"><button class="watch" data-edit-unresolved="${escHtml(u.uid)}" type="button">改字</button><button class="watch" data-resolve-unresolved="${escHtml(u.uid)}" type="button">已修改</button><button class="watch" data-dismiss-unresolved="${escHtml(u.uid)}" type="button">保留原样</button></div>
       </div>`;
     });
     return `<div class="corr-panel">
@@ -594,11 +603,12 @@
         <button class="btn" id="genContent" data-gen="all" type="button">生成精读文稿与核心纲要</button>
       </div>`;
     return `
-      <div class="card-meta">AI 整理 · 点击「观看」定位 · 「展开」看全文${fromPublic.document ? " · 来源：公开版" : ""}${docStale ? ' <span class="stale-mark">待更新</span>' : ""}${docUnconfirmed ? ' <span class="stale-mark">基于未确认字幕</span>' : ""}${docManuallyEdited ? ' <span class="stale-mark">已手动修改</span>' : ""}
+      <div class="card-meta">AI 整理 · 点击「观看」定位 · 「展开」看全文${fromPublic.document ? " · 来源：公开版" : ""}${docStale && !docStaleIgnored ? ' <span class="stale-mark">待更新</span>' : ""}${docUnconfirmed ? ' <span class="stale-mark">基于未确认字幕</span>' : ""}${docManuallyEdited ? ' <span class="stale-mark">已手动修改</span>' : ""}
         <button class="btn" id="regenContent" data-gen="doc" type="button">重新生成文稿</button>
         ${hasPrevious ? '<button class="btn" id="restorePrevious" type="button">恢复上一版</button>' : ""}
         <button class="btn" id="exportDoc" type="button">导出 Markdown</button>
       </div>
+      ${docStale && !docStaleIgnored ? `<div class="stale-hint"><span>现在的文稿是在字幕改动之前生成的</span><button class="watch" id="staleRegen" data-gen="doc" type="button">重新生成</button><button class="watch" id="ignoreDocStale" type="button">忽略</button></div>` : ""}
       ${correctionsHtml()}
       ${glossaryHtml()}
       ${docSegments
@@ -717,19 +727,21 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 30000);
   }
 
-  // 字幕无 end 字段，结束时间取下一条起始；最后一条默认 +5s
+  // 优先用字幕自身的 end；缺失时取下一条起始（最后一条 +5s）
   function exportSrt() {
     if (!subs.length) return;
     const info = lastInfo || {};
     const srtTime = (sec) => {
-      const h = Math.floor(sec / 3600);
-      const m = Math.floor((sec % 3600) / 60);
-      const s = Math.floor(sec % 60);
-      const ms = Math.round((sec % 1) * 1000);
+      const totalMs = Math.round(Number(sec) * 1000);
+      const h = Math.floor(totalMs / 3600000);
+      const m = Math.floor((totalMs % 3600000) / 60000);
+      const s = Math.floor((totalMs % 60000) / 1000);
+      const ms = totalMs % 1000;
       return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
     };
     const blocks = subs.map((x, i) => {
-      const end = i + 1 < subs.length ? subs[i + 1].t : x.t + 5;
+      const fallback = i + 1 < subs.length ? subs[i + 1].t : x.t + 5;
+      const end = Number.isFinite(x.end) && x.end > x.t ? x.end : fallback;
       return `${i + 1}\n${srtTime(x.t)} --> ${srtTime(end)}\n${x.text}`;
     });
     const blob = new Blob([blocks.join("\n\n") + "\n"], { type: "application/x-subrip;charset=utf-8" });
@@ -1132,6 +1144,35 @@
       if (!r?.ok) return (el("status").textContent = r?.error || "读取本地数据失败");
       const keys = Object.keys(r.videos || {});
       if (!keys.length) return (el("status").textContent = "本地没有可同步的内容");
+      let info = null;
+      try {
+        const r0 = await send({ type: "GET_PAGE_INFO" });
+        if (r0?.ok) info = r0;
+      } catch {
+        /* 非视频页忽略 */
+      }
+      const episodes = info?.episodes || [];
+      if (info?.seriesId && info.courseTitle) {
+        try {
+          await cloudApi("POST", "/keban/series/sync", {
+            bvid: info.bvid,
+            series_id: info.seriesId,
+            course_title: info.courseTitle,
+            author: info.author || null,
+            cover_url: info.cover || null,
+            pages: (info.pages || []).map((x) => ({
+              cid: String(x.cid),
+              page: x.page,
+              title: x.part,
+              order: window.kebanBili.pageOrder(info, x.cid),
+              cover_url: info.cover || null,
+            })),
+            episodes,
+          });
+        } catch {
+          /* 归课元数据上报失败不阻塞同步 */
+        }
+      }
       let ok = 0;
       let fail = 0;
       for (const [i, key] of keys.entries()) {
@@ -1143,16 +1184,21 @@
           contents.subtitle = { items: rec.subtitle.items, source: rec.subtitle.source || "platform_ai" };
         if (rec.document?.segments?.length)
           contents.document = { segments: rec.document.segments, meta: rec.document.meta || {} };
-        if (rec.outline?.nodes) contents.outline = { nodes: rec.outline.nodes };
+        if (rec.outline?.nodes && !Array.isArray(rec.outline.nodes)) contents.outline = rec.outline.nodes;
         if (!Object.keys(contents).length) continue;
         const title = rec.subtitle?.title || rec.document?.title || rec.outline?.title || null;
-        const sameBvid = lastInfo && lastInfo.bvid === bvid;
-        const pg = sameBvid ? (lastInfo.pages || []).find((x) => String(x.cid) === String(cid)) : null;
-        const page = sameBvid ? pg?.page || (lastInfo.cid === cid ? lastInfo.page : null) : null;
-        const series_id = sameBvid ? lastInfo.seriesId || null : null;
-        const course_title = sameBvid ? lastInfo.courseTitle || null : null;
-        const sort_order = sameBvid && lastInfo.cid === cid ? (lastInfo.sortOrder ?? null) : null;
-        const cover_url = sameBvid ? lastInfo.cover || null : null;
+        const sameBvid = info && info.bvid === bvid;
+        const ep = window.kebanBili.episodeFor(info, bvid, cid);
+        const pg = sameBvid ? (info.pages || []).find((x) => String(x.cid) === String(cid)) : null;
+        const page = sameBvid ? pg?.page || (String(info.cid) === String(cid) ? info.page : null) : (ep?.page ?? null);
+        const series_id = ep ? info.seriesId : sameBvid ? info.seriesId || null : null;
+        const course_title = ep ? info.courseTitle : sameBvid ? info.courseTitle || null : null;
+        const sort_order = ep
+          ? (ep.order ?? null)
+          : sameBvid && String(info.cid) === String(cid)
+            ? (info.sortOrder ?? null)
+            : null;
+        const cover_url = sameBvid || ep ? info.cover || null : null;
         el("status").textContent = `正在同步 ${i + 1}/${keys.length}…`;
         const version =
           Math.max(rec.subtitle?.version || 0, rec.document?.version || 0, rec.outline?.version || 0) || Date.now();
@@ -1207,9 +1253,10 @@
     if (Array.isArray(r.subtitles)) subs = r.subtitles;
     docSegments = r.segments;
     corrections = Array.isArray(r.corrections) ? r.corrections : [];
-    unresolved = Array.isArray(r.unresolved) ? r.unresolved.filter((u) => u.status !== "dismissed") : [];
+    unresolved = Array.isArray(r.unresolved) ? r.unresolved.filter(isOpenUnresolved) : [];
     if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
     docStale = false;
+    docStaleIgnored = false;
     docUnconfirmed = !!r.basedOnUnconfirmed;
     docManuallyEdited = false;
     fromPublic.subtitle = false;
@@ -1348,20 +1395,76 @@
       if (Array.isArray(r.corrections)) corrections = r.corrections;
       if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
       docStale = !!docSegments;
+      docStaleIgnored = false;
       el("status").textContent = docStale ? "已撤销纠错，文稿待重新生成" : "已撤销纠错";
       render();
     } else {
       el("status").textContent = (r && r.error) || "撤销失败";
     }
   }
-  async function dismissUnresolved(uid) {
-    const r = await send({ type: "DISMISS_UNRESOLVED", uid });
+  async function ignoreDocStale() {
+    const r = await send({ type: "IGNORE_DOC_STALE" });
     if (r?.ok) {
-      unresolved = (r.unresolved || unresolved).filter((u) => u.status !== "dismissed");
+      docStaleIgnored = true;
+      el("status").textContent = "已忽略更新提示，字幕再改会重新提醒";
       render();
     } else {
       el("status").textContent = (r && r.error) || "操作失败";
     }
+  }
+
+  async function resolveUnresolved(uid, status) {
+    const r = await send({ type: "RESOLVE_UNRESOLVED", uid, status });
+    if (r?.ok) {
+      unresolved = (r.unresolved || unresolved).filter(isOpenUnresolved);
+      el("status").textContent = status === "resolved" ? "已标记为已修改" : "已保留原样";
+      render();
+    } else {
+      el("status").textContent = (r && r.error) || "操作失败";
+    }
+  }
+
+  async function findSubtitleIndex(segmentId, time) {
+    if (segmentId) {
+      const r = await send({ type: "FIND_SUBTITLE_LINES", segmentIds: [segmentId], query: "" });
+      const c = r?.ok && Array.isArray(r.candidates) ? r.candidates[0] : null;
+      if (c) return c.index;
+    }
+    if (Number.isFinite(time)) {
+      let best = -1;
+      let bestDiff = Infinity;
+      subs.forEach((s, i) => {
+        const d = Math.abs(s.t - time);
+        if (d < bestDiff) {
+          bestDiff = d;
+          best = i;
+        }
+      });
+      if (best >= 0 && bestDiff <= 10) return best;
+    }
+    return -1;
+  }
+
+  async function locateUnresolved(uid) {
+    const u = unresolved.find((x) => x.uid === uid);
+    if (!u) return;
+    const segmentIds = u.source_segment_ids || [];
+    let r = await send({ type: "FIND_SUBTITLE_LINES", segmentIds, query: u.original_text || "" });
+    if (r?.ok && !(r.candidates || []).length) {
+      r = await send({ type: "FIND_SUBTITLE_LINES", segmentIds, query: "" });
+    }
+    if (!r?.ok) {
+      el("status").textContent = (r && r.error) || "查找字幕行失败";
+      return;
+    }
+    let candidates = Array.isArray(r.candidates) ? r.candidates : [];
+    if (!candidates.length && Number.isFinite(u.time)) {
+      const idx = await findSubtitleIndex("", u.time);
+      if (idx >= 0) candidates = [{ index: idx, t: subs[idx].t, text: subs[idx].text }];
+    }
+    if (candidates.length === 1) openEditModal({ mode: "sub", index: candidates[0].index });
+    else if (candidates.length > 1) openEditModal({ mode: "candidates", candidates, query: u.original_text || "" });
+    else el("status").textContent = "未在字幕中找到对应行，可直接编辑文稿";
   }
 
   function openEditModal(state) {
@@ -1506,6 +1609,7 @@
         if (Array.isArray(r.corrections)) corrections = r.corrections;
         if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
         docStale = !!docSegments;
+        docStaleIgnored = false;
         closeEditModal();
         el("status").textContent = docStale ? "字幕已修改，文稿待重新生成" : "字幕已修改";
         render();
@@ -1621,6 +1725,7 @@
         qualityStatus = "ready";
         suspects = [];
         docStale = !!docSegments;
+        docStaleIgnored = false;
         fromPublic.subtitle = false;
         el("status").textContent = docStale ? "字幕已替换，文稿待重新生成" : "字幕就绪（用户上传）";
         render();
@@ -1714,15 +1819,23 @@
       render();
       return;
     }
-    if (e.target.closest("#genContent") || e.target.closest("#regenContent")) {
-      const btn = e.target.closest("#genContent") || e.target.closest("#regenContent");
+    if (e.target.closest("#genContent") || e.target.closest("#regenContent") || e.target.closest("#staleRegen")) {
+      const btn =
+        e.target.closest("#genContent") || e.target.closest("#regenContent") || e.target.closest("#staleRegen");
       const mode = btn.dataset.gen || "all";
       track("generate_click", {
-        payload: { type: "content", action: btn.id === "regenContent" ? "regenerate" : "generate" },
+        payload: {
+          type: "content",
+          action: btn.id === "regenContent" || btn.id === "staleRegen" ? "regenerate" : "generate",
+        },
       });
       if (mode === "doc") generateDocument();
       else if (mode === "outline") generateOutline();
       else generateAll();
+      return;
+    }
+    if (e.target.closest("#ignoreDocStale")) {
+      ignoreDocStale();
       return;
     }
     if (e.target.closest("#restorePrevious")) {
@@ -1743,9 +1856,24 @@
       rejectCorrection(rejectBtn.dataset.rejectCorr);
       return;
     }
+    const editUnresolvedBtn = e.target.closest("[data-edit-unresolved]");
+    if (editUnresolvedBtn) {
+      locateUnresolved(editUnresolvedBtn.dataset.editUnresolved);
+      return;
+    }
+    const seekBtn = e.target.closest("[data-seek-video]");
+    if (seekBtn) {
+      send({ type: "SEEK_TO", time: Number(seekBtn.dataset.seekVideo) });
+      return;
+    }
+    const resolveUnresolvedBtn = e.target.closest("[data-resolve-unresolved]");
+    if (resolveUnresolvedBtn) {
+      resolveUnresolved(resolveUnresolvedBtn.dataset.resolveUnresolved, "resolved");
+      return;
+    }
     const dismissBtn = e.target.closest("[data-dismiss-unresolved]");
     if (dismissBtn) {
-      dismissUnresolved(dismissBtn.dataset.dismissUnresolved);
+      resolveUnresolved(dismissBtn.dataset.dismissUnresolved, "dismissed");
       return;
     }
     const editSubBtn = e.target.closest("[data-edit-sub]");

@@ -320,6 +320,22 @@
         font-size: 10px;
         font-weight: 600;
       }
+      .stale-hint {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin: 6px 0 8px;
+        padding: 6px 8px;
+        border: 1px solid #f0d9b5;
+        border-radius: 6px;
+        background: #fffaf2;
+        font-size: 11px;
+        line-height: 1.5;
+        color: #8a5a1a;
+      }
+      .stale-hint span {
+        flex: 1;
+      }
       .corr-panel {
         margin: 6px 0 10px;
         padding: 8px 10px;
@@ -804,6 +820,7 @@
       <button class="tab" data-tab="outline" type="button">纲要</button>
     </div>
     <div class="body" id="body"></div>
+    <script src="bili.js"></script>
     <script src="sidepanel.js"></script>
   </body>
 </html>

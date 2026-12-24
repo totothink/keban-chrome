@@ -15,6 +15,7 @@ const files = [
   'background.js',
   'content.js',
   'cloud.js',
+  'bili.js',
   'db.js',
   'llm.js',
   'pipeline.js',
