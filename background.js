@@ -67,6 +67,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     switch (msg?.type) {
       case "GET_PAGE_INFO":
       case "GET_LOCAL_CONTENTS":
+      case "GET_SYNC_STATUS":
+      case "GET_ANON_CONTENT":
+      case "MERGE_ANON_CONTENT":
+      case "CLEAR_LOCAL_CONTENT":
+      case "SYNC_KEYS":
       case "GET_PLAYER_STATE":
       case "SEEK_TO":
       case "GET_SUBTITLES":
@@ -92,6 +97,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case "CONFIRM_GLOSSARY_TERM":
       case "DELETE_GLOSSARY_TERM":
       case "SAVE_GLOSSARY_TERM":
+      case "REFRESH_GLOSSARY":
       case "UPDATE_SUBTITLE_SUSPECT":
       case "DOWNLOAD_VIDEO": {
         const tab = await chrome.tabs.query({ active: true, currentWindow: true });

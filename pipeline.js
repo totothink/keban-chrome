@@ -333,10 +333,10 @@
     }));
   }
 
-  async function callOutlineLLM(videoTitle, courseTitle, article, hint) {
+  async function callOutlineLLM(videoTitle, courseTitle, article, hint, glossary = []) {
     const json = await chatJson(
       P.OUTLINE_SYSTEM,
-      `视频标题：${videoTitle}\n\n课程名称：${courseTitle || "（未知）"}\n\n精读文稿：\n${JSON.stringify(article)}${hint ? "\n\n" + hint : ""}`,
+      `视频标题：${videoTitle}\n\n课程名称：${courseTitle || "（未知）"}\n\n精读文稿：\n${JSON.stringify(article)}${glossaryHint(glossary)}${hint ? "\n\n" + hint : ""}`,
     );
     if (!json.argument_structure || !Array.isArray(json.argument_structure.nodes)) throw new Error("LLM 输出格式异常");
     return json;
@@ -421,12 +421,13 @@
     };
   }
 
-  async function generateOutline(videoTitle, document, courseTitle) {
+  async function generateOutline(videoTitle, document, courseTitle, options = {}) {
     const article = normalizeDocumentForOutline(document);
     if (!article) throw new Error("需先生成精读文稿");
+    const glossary = options.glossary || [];
     const totalChars = JSON.stringify(article).length;
     if (totalChars <= MAX_CALL_CHARS) {
-      let json = await callOutlineLLM(videoTitle, courseTitle, article);
+      let json = await callOutlineLLM(videoTitle, courseTitle, article, "", glossary);
       let v = validateOutline(json, article);
       const dropped =
         (json.core_questions || []).length -
@@ -440,6 +441,7 @@
           courseTitle,
           article,
           "上一轮存在无效 paragraph_id，请只引用输入文稿中的段落",
+          glossary,
         );
         v = validateOutline(json, article);
       }
@@ -462,7 +464,8 @@
     if (group.length) groups.push(group);
     for (let i = 1; i < groups.length; i++) groups[i] = [...groups[i - 1].slice(-OVERLAP_PARAGRAPHS), ...groups[i]];
     const merged = [];
-    for (const g of groups) merged.push(validateOutline(await callOutlineLLM(videoTitle, courseTitle, g), article));
+    for (const g of groups)
+      merged.push(validateOutline(await callOutlineLLM(videoTitle, courseTitle, g, "", glossary), article));
     return renumberOutline(merged.reduce(mergeOutlines));
   }
 
@@ -515,6 +518,40 @@
       const terms = [e.term, ...(Array.isArray(e.aliases) ? e.aliases : [])].map((x) => String(x || "").toLowerCase());
       return terms.some((t) => t && text.includes(t));
     });
+  }
+
+  // discipline_context.evidence（segment_id 字符串）规整为 ADR 0013 §5.2 对象数组
+  function normalizeGlossaryEvidence(raw, ctx = {}) {
+    const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    const out = [];
+    for (const item of list) {
+      if (typeof item === "string") {
+        const s = item.trim();
+        if (!s) continue;
+        if (/^s\d+$/.test(s) && Array.isArray(ctx.items)) {
+          const idx = segmentRawIndex(ctx.items, s);
+          const sub = idx >= 0 ? ctx.items[idx] : null;
+          if (sub) {
+            const ev = {};
+            if (ctx.bvid) ev.bvid = ctx.bvid;
+            if (ctx.cid) ev.cid = String(ctx.cid);
+            if (Number.isFinite(sub.t)) ev.t = sub.t;
+            ev.quote = sub.text;
+            out.push(ev);
+            continue;
+          }
+        }
+        out.push({ quote: s });
+      } else if (item && typeof item === "object") {
+        const ev = {};
+        if (item.bvid != null) ev.bvid = String(item.bvid);
+        if (item.cid != null) ev.cid = String(item.cid);
+        if (item.t != null && Number.isFinite(Number(item.t))) ev.t = Number(item.t);
+        if (item.quote != null) ev.quote = String(item.quote);
+        if (Object.keys(ev).length) out.push(ev);
+      }
+    }
+    return out;
   }
 
   function applyModelCorrections(items, corrections = [], rejected = []) {
@@ -631,6 +668,7 @@
     segmentIdForRawIndex,
     detectMissingIntervals,
     matchedGlossary,
+    normalizeGlossaryEvidence,
     applyModelCorrections,
     rebuildSegmentText,
   };

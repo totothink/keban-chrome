@@ -658,6 +658,71 @@
         accent-color: #257de0;
         cursor: pointer;
       }
+      .acc-sync-note {
+        margin-top: 6px;
+        padding: 6px 8px;
+        border-radius: 6px;
+        background: #fff8e6;
+        border: 1px solid #f0e0b8;
+        font-size: 11px;
+        line-height: 1.5;
+        color: #8a5a00;
+      }
+      .acc-sync-status {
+        margin-top: 10px;
+        font-size: 11px;
+        color: #5c6270;
+      }
+      .acc-sync-failed {
+        margin-top: 8px;
+        border: 1px solid #f3d6d6;
+        border-radius: 8px;
+        background: #fff7f7;
+        padding: 6px 8px;
+      }
+      .acc-fail-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11px;
+        font-weight: 600;
+        color: #b83a3a;
+        margin-bottom: 4px;
+      }
+      .acc-fail-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 4px 0;
+      }
+      .acc-fail-meta {
+        flex: 1;
+        min-width: 0;
+      }
+      .acc-fail-title {
+        font-size: 11px;
+        color: #1a1a1d;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .acc-fail-err {
+        font-size: 10px;
+        color: #9499a0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .sync-badge {
+        flex: none;
+        font-size: 10px;
+        color: #8a5a00;
+        background: #fff8e6;
+        border: 1px solid #f0e0b8;
+        border-radius: 4px;
+        padding: 1px 5px;
+        white-space: nowrap;
+      }
       .doc-line {
         padding: 8px 10px;
         border-radius: 6px;
@@ -725,6 +790,8 @@
         <span class="video" id="video">未识别视频</span>
         <button class="btn" id="reloadPage" type="button" style="display: none">刷新</button>
       </span>
+      <span class="sync-badge" id="syncBadge" style="display: none" title="本机改动未同步到云端">未同步</span>
+      <button class="btn" id="statusSettings" type="button" style="display: none">去设置</button>
       <button class="btn" id="accountBtn" type="button">登录</button>
       <button class="btn" id="layoutSwitch" type="button">⇄ 学习</button>
     </div>
@@ -774,7 +841,31 @@
           <input type="checkbox" id="autoSyncToggle" checked />
           <span>自动同步云端</span>
         </label>
+        <div class="acc-sync-note" id="autoSyncNote" style="display: none">已关闭：本机内容不再上传，课程库看不到新内容。</div>
+        <div class="acc-sync-status" id="accSyncStatus"></div>
+        <div class="acc-sync-failed" id="accSyncFailed" style="display: none"></div>
         <button class="acc-submit" id="syncAll" type="button" style="margin-top: 12px">同步全部本地内容到云端</button>
+      </div>
+    </div>
+    <div class="confirm-mask" id="logoutMask" style="display: none">
+      <div class="confirm-box" role="dialog" aria-modal="true" style="max-width: 340px">
+        <div class="confirm-title" id="logoutTitle">退出登录</div>
+        <div class="confirm-text" id="logoutText"></div>
+        <div class="confirm-actions" style="flex-wrap: wrap">
+          <button class="btn" id="logoutCancel" type="button">取消</button>
+          <button class="btn" id="logoutKeep" type="button">仍然退出、保留本机内容</button>
+          <button class="acc-submit" id="logoutSync" type="button" style="width: auto; padding: 4px 14px; font-size: 12px">传完再退</button>
+        </div>
+      </div>
+    </div>
+    <div class="confirm-mask" id="mergeMask" style="display: none">
+      <div class="confirm-box" role="dialog" aria-modal="true">
+        <div class="confirm-title">本机有 <span id="mergeCount">0</span> 集内容，要并入这个账号吗？</div>
+        <div class="confirm-text">并入后会给这些内容打上当前账号标记并上传到云端；不并入则留在本机，登录状态下看不到，退出登录后仍在。</div>
+        <div class="confirm-actions">
+          <button class="btn" id="mergeDecline" type="button">不并入</button>
+          <button class="acc-submit" id="mergeAccept" type="button" style="width: auto; padding: 4px 14px; font-size: 12px">并入并上传</button>
+        </div>
       </div>
     </div>
     <div class="confirm-mask" id="srtConfirm" style="display: none">
@@ -799,6 +890,10 @@
         <div class="edit-field" id="editField2" style="display: none">
           <div class="edit-label" id="editLabel2"></div>
           <input class="edit-input" id="editInput2" />
+        </div>
+        <div class="edit-field" id="editField3" style="display: none">
+          <div class="edit-label" id="editLabel3"></div>
+          <input class="edit-input" id="editInput3" />
         </div>
         <div class="confirm-actions">
           <button class="btn" id="editCancel" type="button">取消</button>

@@ -394,7 +394,7 @@
     return { courseKey, entries };
   }
 
-  function mergeProposedGlossary(entries, proposed = []) {
+  function mergeProposedGlossary(entries, proposed = [], evidenceCtx = null) {
     const next = [...(entries || [])];
     const seen = new Set();
     for (const e of next) {
@@ -412,7 +412,7 @@
         term,
         aliases,
         explanation: String(p.explanation || "").trim(),
-        evidence: Array.isArray(p.evidence) ? p.evidence : [],
+        evidence: window.kebanPipeline.normalizeGlossaryEvidence(p.evidence, evidenceCtx || {}),
         source: "model",
         status: "suggested",
       });
@@ -510,7 +510,11 @@
       },
       corrections: applied.records.map((r) => ({ ...r, createdAt: now })),
     });
-    const mergedGlossary = mergeProposedGlossary(glossaryEntries, meta.discipline_context || []);
+    const mergedGlossary = mergeProposedGlossary(glossaryEntries, meta.discipline_context || [], {
+      bvid: info.bvid,
+      cid: info.cid,
+      items: sub.items,
+    });
     if (mergedGlossary.changed) await saveGlossaryEntries(courseKey, mergedGlossary.entries);
     subsCache = applied.items;
     return {
@@ -532,7 +536,11 @@
     const doc = await window.kebanDB.getDocument(key);
     if (!doc?.segments?.length) throw new Error("需先生成精读文稿");
     const cfg = await window.kebanLLM.getConfig();
-    const nodes = await window.kebanPipeline.generateOutline(info.part, doc.segments, info.title);
+    const { entries: glossaryEntries } = await ensureCourseGlossary(info);
+    const sub = await window.kebanDB.getSubtitle(key);
+    const subItems = sub?.items?.length ? sub.items : subsCache || [];
+    const glossary = window.kebanPipeline.matchedGlossary(glossaryEntries, subItems);
+    const nodes = await window.kebanPipeline.generateOutline(info.part, doc.segments, info.title, { glossary });
     if (snapshot) await window.kebanDB.savePrevious(key);
     await window.kebanDB.saveOutlineGeneration(key, {
       outline: {
@@ -555,18 +563,45 @@
     await pushGlossary(courseKey, entries);
   }
 
-  async function saveGlossaryTerm(id, term, explanation) {
+  function normalizeAliases(input, term) {
+    const list = Array.isArray(input) ? input.map(String) : typeof input === "string" ? input.split(/[,，、;；\n]/) : [];
+    const seen = new Set([String(term || "").trim().toLowerCase()]);
+    const out = [];
+    for (const raw of list) {
+      const a = String(raw || "").trim();
+      if (!a) continue;
+      const key = a.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(a);
+    }
+    return out;
+  }
+
+  async function saveGlossaryTerm(id, term, explanation, aliases) {
     const info = await getPageInfo();
     if (!info.ok) throw new Error(info.error || "未识别视频");
     const { courseKey, entries } = await ensureCourseGlossary(info);
     const cleanTerm = String(term || "").trim();
     if (!cleanTerm) throw new Error("术语不能为空");
+    const lower = cleanTerm.toLowerCase();
+    if (entries.some((e) => e.id !== id && String(e.term || "").trim().toLowerCase() === lower)) {
+      throw new Error("术语已存在");
+    }
+    const cleanAliases = normalizeAliases(aliases, cleanTerm);
     let next;
     if (id) {
       if (!entries.some((e) => e.id === id)) throw new Error("术语不存在");
       next = entries.map((e) =>
         e.id === id
-          ? { ...e, term: cleanTerm, explanation: String(explanation || "").trim(), status: "confirmed", source: "user" }
+          ? {
+              ...e,
+              term: cleanTerm,
+              aliases: aliases !== undefined && aliases !== null ? cleanAliases : e.aliases || [],
+              explanation: String(explanation || "").trim(),
+              status: "confirmed",
+              source: "user",
+            }
           : e,
       );
     } else {
@@ -575,7 +610,7 @@
         {
           id: newGlossaryId(),
           term: cleanTerm,
-          aliases: [],
+          aliases: cleanAliases,
           explanation: String(explanation || "").trim(),
           evidence: [],
           source: "user",
@@ -585,6 +620,73 @@
     }
     await saveGlossaryEntries(courseKey, next);
     return { ok: true, entries: next };
+  }
+
+  // 平台术语表手动刷新：并入新条目/更新未改过的条目，不覆盖用户改过（source=user）或已否定（rejected）的条目
+  function mergePlatformGlossary(localEntries = [], platformEntries = []) {
+    const next = (localEntries || []).map((e) => ({ ...e }));
+    const byId = new Map();
+    const byTerm = new Map();
+    for (const e of next) {
+      if (e.id) byId.set(e.id, e);
+      if (e.term) byTerm.set(String(e.term).trim().toLowerCase(), e);
+    }
+    let added = 0;
+    let updated = 0;
+    for (const raw of platformEntries || []) {
+      if (!raw || typeof raw !== "object") continue;
+      const term = String(raw.term || "").trim();
+      if (!term) continue;
+      const key = term.toLowerCase();
+      const existing = (raw.id && byId.get(raw.id)) || byTerm.get(key);
+      const platformFields = {
+        term,
+        aliases: Array.isArray(raw.aliases) ? raw.aliases.map(String).filter(Boolean) : [],
+        explanation: String(raw.explanation || "").trim(),
+        evidence: window.kebanPipeline.normalizeGlossaryEvidence(raw.evidence, {}),
+        source: "course_public",
+        status: "confirmed",
+      };
+      if (!existing) {
+        const entry = { id: raw.id || newGlossaryId(), ...platformFields };
+        next.push(entry);
+        byId.set(entry.id, entry);
+        byTerm.set(key, entry);
+        added++;
+        continue;
+      }
+      if (existing.source === "user" || existing.status === "rejected") continue;
+      const changed =
+        existing.term !== platformFields.term ||
+        JSON.stringify(existing.aliases || []) !== JSON.stringify(platformFields.aliases) ||
+        (existing.explanation || "") !== platformFields.explanation ||
+        JSON.stringify(existing.evidence || []) !== JSON.stringify(platformFields.evidence) ||
+        existing.source !== "course_public" ||
+        existing.status !== "confirmed";
+      if (changed) {
+        Object.assign(existing, platformFields);
+        updated++;
+      }
+    }
+    return { entries: next, added, updated };
+  }
+
+  async function refreshPublicGlossary(info) {
+    const courseKey = courseKeyOf(info);
+    const { entries: local } = await ensureCourseGlossary(info);
+    if (!window.kebanCloud) throw new Error("云端不可用");
+    const pub = await window.kebanCloud.cloudApi(
+      "GET",
+      `/keban/public-glossary?course_key=${encodeURIComponent(courseKey)}`,
+      null,
+      false,
+    );
+    if (!pub?.ok) throw new Error(pub?.error || "读取平台术语表失败");
+    if (pub.status !== 200) throw new Error(pub.data?.message || pub.data?.detail || "读取平台术语表失败");
+    const platform = Array.isArray(pub.data?.entries) ? pub.data.entries : [];
+    const merged = mergePlatformGlossary(local, platform);
+    await saveGlossaryEntries(courseKey, merged.entries);
+    return { ok: true, entries: merged.entries, added: merged.added, updated: merged.updated };
   }
 
   async function confirmCorrection(id) {
@@ -752,7 +854,7 @@
     if (!nextTitle) throw new Error("段落标题不能为空");
     const segments = doc.segments.map((s, i) => (i === index ? { ...s, title: nextTitle } : s));
     const meta = { ...(doc.meta || {}), manually_edited_title: true };
-    await window.kebanDB.updateDocument(key, { segments, meta });
+    await window.kebanDB.updateDocument(key, { segments, meta, locallyEdited: true });
     return { ok: true, segments, manuallyEdited: true };
   }
 
@@ -773,7 +875,7 @@
       return next;
     });
     const meta = { ...(doc.meta || {}), manually_edited_title: true, manually_edited_body: true };
-    await window.kebanDB.updateDocument(key, { segments, meta });
+    await window.kebanDB.updateDocument(key, { segments, meta, locallyEdited: true });
     return { ok: true, segments, manuallyEdited: true };
   }
 
@@ -792,7 +894,7 @@
       return next;
     });
     const meta = { ...(doc.meta || {}), manually_edited_body: true };
-    await window.kebanDB.updateDocument(key, { segments, meta });
+    await window.kebanDB.updateDocument(key, { segments, meta, locallyEdited: true });
     return { ok: true, segments, manuallyEdited: true };
   }
 
@@ -862,6 +964,42 @@
           const videos = await window.kebanDB.listLatest();
           const progress = await window.kebanDB.listProgress();
           return sendResponse({ ok: true, videos, progress });
+        }
+        case "GET_SYNC_STATUS": {
+          if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
+          const titles = await window.kebanDB.listContentTitles();
+          return sendResponse({ ok: true, keys: Object.keys(titles), titles });
+        }
+        case "GET_ANON_CONTENT": {
+          if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
+          const list = await window.kebanDB.listAnonymous();
+          return sendResponse({ ok: true, count: list.length, keys: list.map((x) => x.videoKey) });
+        }
+        case "MERGE_ANON_CONTENT": {
+          if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
+          const owner = await window.kebanDB.currentOwner();
+          if (!owner) return sendResponse({ ok: false, error: "请先登录" });
+          const merged = await window.kebanDB.mergeAnonymous(owner);
+          if (merged.keys.length) {
+            const { [DIRTY_KEY]: dirty = [] } = await chrome.storage.local.get(DIRTY_KEY);
+            await chrome.storage.local.set({ [DIRTY_KEY]: Array.from(new Set([...dirty, ...merged.keys])) });
+            for (const g of merged.glossaries) await pushGlossary(g.courseKey, g.entries);
+            scheduleAutoSync(300);
+          }
+          return sendResponse({ ok: true, count: merged.keys.length });
+        }
+        case "CLEAR_LOCAL_CONTENT": {
+          if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
+          await window.kebanDB.clearAll();
+          subsCache = null;
+          return sendResponse({ ok: true });
+        }
+        case "SYNC_KEYS": {
+          try {
+            return sendResponse(await syncKeys(msg.keys || []));
+          } catch (e) {
+            return sendResponse({ ok: false, error: e.message });
+          }
         }
         case "GET_PROGRESS": {
           if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
@@ -959,7 +1097,9 @@
               staleIgnored:
                 doc.status === "stale" && doc.staleIgnoredVersion != null && doc.staleIgnoredVersion === sub?.version,
               basedOnUnconfirmed: !!doc.meta?.based_on_unconfirmed_subtitle,
-              manuallyEdited: !!(doc.meta?.manually_edited || doc.meta?.manually_edited_title || doc.meta?.manually_edited_body),
+              manuallyEdited:
+                !!doc.locallyEdited ||
+                (!doc.fromPublic && !!(doc.meta?.manually_edited || doc.meta?.manually_edited_title || doc.meta?.manually_edited_body)),
               corrections: await window.kebanDB.listCorrections(key),
               unresolved: withUnresolvedUids(doc.meta?.unresolved_items || []),
               hasPrevious: !!(await window.kebanDB.getPrevious(key)),
@@ -970,11 +1110,17 @@
             const d = cloud?.ok && cloud.contents.document;
             const segments = (d?.content && d.content.segments) || [];
             if (segments.length) {
+              const meta = { ...((d.content && d.content.meta) || {}) };
+              if (cloud.fromPublic) {
+                delete meta.manually_edited;
+                delete meta.manually_edited_title;
+                delete meta.manually_edited_body;
+              }
               if (window.kebanDB) {
                 await window.kebanDB.saveDocument(
                   key,
                   segments,
-                  (d.content && d.content.meta) || {},
+                  meta,
                   !!cloud.fromPublic,
                   info.part,
                   !cloud.fromPublic,
@@ -985,14 +1131,10 @@
                 ok: true,
                 segments,
                 fromPublic: !!cloud.fromPublic,
-                basedOnUnconfirmed: !!(d.content && d.content.meta && d.content.meta.based_on_unconfirmed_subtitle),
-                manuallyEdited: !!(
-                  d.content &&
-                  d.content.meta &&
-                  (d.content.meta.manually_edited || d.content.meta.manually_edited_title || d.content.meta.manually_edited_body)
-                ),
+                basedOnUnconfirmed: !!meta.based_on_unconfirmed_subtitle,
+                manuallyEdited: !!(meta.manually_edited || meta.manually_edited_title || meta.manually_edited_body),
                 corrections: [],
-                unresolved: withUnresolvedUids((d.content && d.content.meta && d.content.meta.unresolved_items) || []),
+                unresolved: withUnresolvedUids(meta.unresolved_items || []),
                 hasPrevious: false,
               });
             }
@@ -1220,7 +1362,16 @@
         }
         case "SAVE_GLOSSARY_TERM": {
           try {
-            return sendResponse(await saveGlossaryTerm(msg.id, msg.term, msg.explanation));
+            return sendResponse(await saveGlossaryTerm(msg.id, msg.term, msg.explanation, msg.aliases));
+          } catch (e) {
+            return sendResponse({ ok: false, error: e.message });
+          }
+        }
+        case "REFRESH_GLOSSARY": {
+          try {
+            const info = await getPageInfo();
+            if (!info.ok) return sendResponse(info);
+            return sendResponse(await refreshPublicGlossary(info));
           } catch (e) {
             return sendResponse({ ok: false, error: e.message });
           }
@@ -1286,7 +1437,9 @@
   // ---------- 自动同步云端：脏标记队列 + 防抖 flush ----------
   const AUTO_SYNC_KEY = "keban_auto_sync"; // false = 关闭（默认开启）
   const DIRTY_KEY = "keban_dirty"; // 待同步 videoKey 队列
-  const SYNCED_USER_KEY = "keban_synced_user"; // 已完成首次全量补传的账号
+  const FAILED_KEY = "keban_sync_failed"; // 同步失败明细 { [videoKey]: { error, at } }
+  const SYNCED_USERS_KEY = "keban_synced_users"; // 已完成首次全量补传的账号
+  const SYNCED_USER_KEY = "keban_synced_user"; // 旧版单账号标记（兼容迁移）
   let autoSyncRunning = false;
   let autoSyncTimer = null;
 
@@ -1300,14 +1453,90 @@
     if (dirty.includes(videoKey)) await chrome.storage.local.set({ [DIRTY_KEY]: dirty.filter((k) => k !== videoKey) });
   }
 
+  async function addFailed(videoKey, error) {
+    const { [FAILED_KEY]: failed = {} } = await chrome.storage.local.get(FAILED_KEY);
+    await chrome.storage.local.set({ [FAILED_KEY]: { ...(failed || {}), [videoKey]: { error, at: Date.now() } } });
+  }
+
+  async function removeFailed(videoKey) {
+    const { [FAILED_KEY]: failed = {} } = await chrome.storage.local.get(FAILED_KEY);
+    if (!failed || !(videoKey in failed)) return;
+    const next = { ...failed };
+    delete next[videoKey];
+    await chrome.storage.local.set({ [FAILED_KEY]: next });
+  }
+
   function scheduleAutoSync(delay = 2500) {
     clearTimeout(autoSyncTimer);
     autoSyncTimer = setTimeout(() => flushAutoSync(), delay);
   }
 
-  // 上传单个视频的本地最新内容；失败保留在队列中，下次触发重试
+  // 当前页可提供分 P / 合集元数据；历史队列里的其他 bvid 没有元数据，仍可同步但不自动归课
+  async function currentPageInfo() {
+    try {
+      const info = await getPageInfo();
+      if (info?.ok) return info;
+    } catch {
+      /* 非视频页忽略 */
+    }
+    return null;
+  }
+
+  async function reportSeriesSync(pageInfo) {
+    if (!pageInfo?.seriesId || !pageInfo.courseTitle || !window.kebanCloud) return;
+    try {
+      await window.kebanCloud.cloudApi("POST", "/keban/series/sync", {
+        bvid: pageInfo.bvid,
+        series_id: pageInfo.seriesId,
+        course_title: pageInfo.courseTitle,
+        author: pageInfo.author || null,
+        cover_url: pageInfo.cover || null,
+        pages: (pageInfo.pages || []).map((x) => ({
+          cid: String(x.cid),
+          page: x.page,
+          title: x.part,
+          order: window.kebanBili.pageOrder(pageInfo, x.cid),
+          cover_url: pageInfo.cover || null,
+        })),
+        episodes: pageInfo.episodes || [],
+      });
+    } catch {
+      /* 归课元数据上报失败不阻塞内容同步 */
+    }
+  }
+
+  function syncMetaFor(pageInfo, bvid, cid) {
+    const ep = window.kebanBili.episodeFor(pageInfo, bvid, cid);
+    if (pageInfo && pageInfo.bvid === bvid) {
+      const pg = (pageInfo.pages || []).find((x) => String(x.cid) === String(cid));
+      const page = pg?.page || (String(pageInfo.cid) === String(cid) ? pageInfo.page : null);
+      return {
+        page,
+        meta: {
+          seriesId: pageInfo.seriesId || null,
+          courseTitle: pageInfo.courseTitle || null,
+          sortOrder: ep?.order ?? (String(pageInfo.cid) === String(cid) ? pageInfo.sortOrder : null),
+          cover: pageInfo.cover || null,
+        },
+      };
+    }
+    if (ep) {
+      return {
+        page: ep.page ?? null,
+        meta: {
+          seriesId: pageInfo.seriesId,
+          courseTitle: pageInfo.courseTitle,
+          sortOrder: ep.order ?? null,
+          cover: pageInfo.cover || null,
+        },
+      };
+    }
+    return { page: null, meta: null };
+  }
+
+  // 上传单个视频的本地最新内容（只读取当前账号槽位）
   async function syncOneVideo(key, page = null, meta = null) {
-    if (!window.kebanDB || !window.kebanCloud) return { ok: false };
+    if (!window.kebanDB || !window.kebanCloud) return { ok: false, error: "本地数据库或云端不可用" };
     const [bvid, cid] = key.split(":");
     const [sub, doc, ana] = await Promise.all([
       window.kebanDB.getSubtitle(key),
@@ -1318,7 +1547,7 @@
     if (sub?.items?.length) contents.subtitle = { items: sub.items, source: sub.source || "platform_ai" };
     if (doc?.segments?.length) contents.document = { segments: doc.segments, meta: doc.meta || {} };
     if (ana?.nodes && !Array.isArray(ana.nodes)) contents.outline = ana.nodes;
-    if (!Object.keys(contents).length) return { ok: true };
+    if (!Object.keys(contents).length) return { ok: true, empty: true };
     const title = sub?.title || doc?.title || ana?.title || null;
     // 最后改动时间 = 三类内容版本的最大值；上传后云端按同一时间戳比较早晚（D10）
     const version = Math.max(sub?.version || 0, doc?.version || 0, ana?.version || 0) || Date.now();
@@ -1332,7 +1561,9 @@
       cover_url: meta?.cover || null,
       contents,
     });
-    if (!(r?.ok && r.status === 200)) return { ok: false, unauthorized: r?.ok && r.status === 401 };
+    if (r?.ok && r.status === 409) return { ok: false, conflict: true, error: "云端也有更新" };
+    if (r?.ok && r.status === 401) return { ok: false, unauthorized: true, error: "登录已过期" };
+    if (!(r?.ok && r.status === 200)) return { ok: false, error: r?.error || `同步失败（${r?.status || "网络错误"}）` };
     const progress = await window.kebanDB.getProgress(key);
     if (progress?.paragraph_id) {
       try {
@@ -1349,6 +1580,11 @@
     return { ok: true };
   }
 
+  async function expireAuth() {
+    await chrome.storage.local.remove(["keban_token", "keban_user"]);
+    await chrome.storage.local.set({ keban_auth_expired: true });
+  }
+
   async function flushAutoSync() {
     if (autoSyncRunning) return;
     const cfg = await chrome.storage.local.get([AUTO_SYNC_KEY, DIRTY_KEY, "keban_token"]);
@@ -1356,36 +1592,8 @@
     const dirty = cfg[DIRTY_KEY] || [];
     autoSyncRunning = true;
     try {
-      // 当前页可提供分 P / 合集元数据；历史队列里的其他 bvid 没有元数据，仍可同步但不自动归课
-      let pageInfo = null;
-      try {
-        const info = await getPageInfo();
-        if (info?.ok) pageInfo = info;
-      } catch {
-        /* 非视频页忽略 */
-      }
-      // 上报当前 bvid 的分P/合集元数据：云端已有但未归课的视频随之补归并补全 page/标题
-      if (pageInfo?.seriesId && pageInfo.courseTitle) {
-        try {
-          await window.kebanCloud.cloudApi("POST", "/keban/series/sync", {
-            bvid: pageInfo.bvid,
-            series_id: pageInfo.seriesId,
-            course_title: pageInfo.courseTitle,
-            author: pageInfo.author || null,
-            cover_url: pageInfo.cover || null,
-            pages: (pageInfo.pages || []).map((x) => ({
-              cid: String(x.cid),
-              page: x.page,
-              title: x.part,
-              order: window.kebanBili.pageOrder(pageInfo, x.cid),
-              cover_url: pageInfo.cover || null,
-            })),
-            episodes: pageInfo.episodes || [],
-          });
-        } catch {
-          /* 归课元数据上报失败不阻塞内容同步 */
-        }
-      }
+      const pageInfo = await currentPageInfo();
+      await reportSeriesSync(pageInfo);
       if (!dirty.length) return;
       for (const key of dirty) {
         const [bvid, cid] = key.split(":");
@@ -1393,67 +1601,116 @@
           await removeDirty(key);
           continue;
         }
-        let page = null;
-        let meta = null;
-        const ep = window.kebanBili.episodeFor(pageInfo, bvid, cid);
-        if (pageInfo && pageInfo.bvid === bvid) {
-          const pg = (pageInfo.pages || []).find((x) => String(x.cid) === String(cid));
-          page = pg?.page || (String(pageInfo.cid) === String(cid) ? pageInfo.page : null);
-          meta = {
-            seriesId: pageInfo.seriesId || null,
-            courseTitle: pageInfo.courseTitle || null,
-            sortOrder: ep?.order ?? (String(pageInfo.cid) === String(cid) ? pageInfo.sortOrder : null),
-            cover: pageInfo.cover || null,
-          };
-        } else if (ep) {
-          page = ep.page ?? null;
-          meta = {
-            seriesId: pageInfo.seriesId,
-            courseTitle: pageInfo.courseTitle,
-            sortOrder: ep.order ?? null,
-            cover: pageInfo.cover || null,
-          };
-        }
+        const { page, meta } = syncMetaFor(pageInfo, bvid, cid);
         const res = await syncOneVideo(key, page, meta);
+        if (res.empty) continue; // 本地没有当前账号的内容（可能是其他账号的待同步项），保留队列
         if (!res.ok) {
           if (res.unauthorized) {
-            await chrome.storage.local.remove(["keban_token", "keban_user"]);
-            await chrome.storage.local.set({ keban_auth_expired: true });
+            await expireAuth();
             return;
           }
-          break; // 失败保留队列，下次触发重试
+          if (res.conflict) break; // 云端更新，保留待同步等用户决定
+          await removeDirty(key);
+          await addFailed(key, res.error || "同步失败");
+          break;
         }
         await removeDirty(key);
+        await removeFailed(key);
       }
     } finally {
       autoSyncRunning = false;
     }
   }
 
+  // 显式同步指定集（重试失败项 / 传完再退）：逐集尝试，返回汇总
+  async function syncKeys(keys = []) {
+    const cfg = await chrome.storage.local.get("keban_token");
+    if (!cfg.keban_token) return { ok: false, error: "请先登录" };
+    const list = Array.isArray(keys) ? keys.filter(Boolean) : [];
+    const pageInfo = await currentPageInfo();
+    await reportSeriesSync(pageInfo);
+    let succeeded = 0;
+    let failed = 0;
+    let conflict = 0;
+    for (const key of list) {
+      const [bvid, cid] = key.split(":");
+      if (!bvid || !cid) continue;
+      const { page, meta } = syncMetaFor(pageInfo, bvid, cid);
+      const res = await syncOneVideo(key, page, meta);
+      if (res.ok) {
+        succeeded++;
+        await removeDirty(key);
+        await removeFailed(key);
+        continue;
+      }
+      if (res.unauthorized) {
+        await expireAuth();
+        return { ok: false, unauthorized: true, error: "登录已过期", succeeded, failed };
+      }
+      if (res.conflict) {
+        conflict++;
+        failed++;
+        await removeFailed(key);
+        continue;
+      }
+      failed++;
+      await removeDirty(key);
+      await addFailed(key, res.error || "同步失败");
+    }
+    return { ok: true, succeeded, failed, conflict };
+  }
+
   // 该账号首次登录时把本地存量全部入队补传一次
   async function ensureInitialSync() {
-    const cfg = await chrome.storage.local.get([AUTO_SYNC_KEY, "keban_token", "keban_user", SYNCED_USER_KEY]);
+    const cfg = await chrome.storage.local.get([
+      AUTO_SYNC_KEY,
+      "keban_token",
+      "keban_user",
+      SYNCED_USERS_KEY,
+      SYNCED_USER_KEY,
+    ]);
     if (cfg[AUTO_SYNC_KEY] === false || !cfg.keban_token || !window.kebanDB) return;
-    const uid = cfg.keban_user?.email || "unknown";
-    if (cfg[SYNCED_USER_KEY] === uid) return;
+    const uid = cfg.keban_user?.id || cfg.keban_user?.email || "unknown";
+    const synced = Array.isArray(cfg[SYNCED_USERS_KEY]) ? [...cfg[SYNCED_USERS_KEY]] : [];
+    const legacySynced =
+      !!cfg[SYNCED_USER_KEY] && cfg[SYNCED_USER_KEY] === (cfg.keban_user?.email || cfg.keban_user?.id);
+    if (synced.includes(uid)) return;
+    if (legacySynced) {
+      await chrome.storage.local.set({ [SYNCED_USERS_KEY]: [...synced, uid] });
+      await chrome.storage.local.remove(SYNCED_USER_KEY);
+      return;
+    }
     const videos = await window.kebanDB.listLatest();
     const keys = Object.keys(videos);
     if (keys.length) {
       const { [DIRTY_KEY]: dirty = [] } = await chrome.storage.local.get(DIRTY_KEY);
       await chrome.storage.local.set({ [DIRTY_KEY]: Array.from(new Set([...dirty, ...keys])) });
     }
-    await chrome.storage.local.set({ [SYNCED_USER_KEY]: uid });
+    await chrome.storage.local.set({ [SYNCED_USERS_KEY]: [...synced, uid] });
     if (keys.length) scheduleAutoSync(500);
   }
 
   window.addEventListener("keban:saved", (e) => {
-    addDirty(e.detail).then(() => scheduleAutoSync());
+    chrome.storage.local.get("keban_token").then(({ keban_token }) => {
+      if (!keban_token) return;
+      addDirty(e.detail).then(() => scheduleAutoSync());
+    });
   });
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
+    if (changes.keban_token) subsCache = null;
     if (changes.keban_token || changes[AUTO_SYNC_KEY]) ensureInitialSync().then(() => scheduleAutoSync(500));
   });
+
+  // 退出登录默认清空本机内容；没有可用的 B 站标签页时留标记，下次打开 B 站页面再清
+  (async () => {
+    const { keban_clear_pending } = await chrome.storage.local.get("keban_clear_pending");
+    if (!keban_clear_pending || !window.kebanDB) return;
+    await window.kebanDB.clearAll();
+    subsCache = null;
+    await chrome.storage.local.remove("keban_clear_pending");
+  })();
 
   ensureInitialSync().then(() => scheduleAutoSync(500));
 })();

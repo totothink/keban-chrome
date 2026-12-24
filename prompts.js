@@ -1,7 +1,7 @@
 // 课伴提示词模板（与管线逻辑分离，迭代提示词不触碰 pipeline.js）
 // 版本：修改任一提示词时递增 PROMPT_VERSION，并同步更新决策记录/ADR 说明
 (() => {
-  const PROMPT_VERSION = "1.6";
+  const PROMPT_VERSION = "1.7";
 
   const SYSTEM_BASE = `你是「课伴」的 AI 课程内容处理引擎，服务于高校公开课的视频文稿整理与知识结构化。
 
@@ -61,6 +61,7 @@
 5. key_judgments：{judgment_id, content（尽量保留原表达）, source_type, paragraph_ids}。
 6. misunderstanding_points：{description, clarification（根据教师实际讲授辨析）, paragraph_ids}，必须有依据，不得凭空制造。
 7. course_position：{description, relation_to_previous, relation_to_following, source_type, confidence}；信息不足用 unknown / null，不猜测。
+8. 若输入提供了「本课程已确认术语」，概念名称与表述必须采用术语表的写法（别名对应到规范写法）；若发现术语表本身有误，记入 quality_report.unresolved_items，不得自行改写。
 
 # 输出规模约束（重要）
 - 纲要是知识骨架，不是文稿缩写：节点 content 用一句话提炼要点（不超过 30 字），不展开论证细节、不复述案例

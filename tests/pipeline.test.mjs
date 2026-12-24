@@ -317,6 +317,67 @@ test("长文稿分块（核心纲要合并）", async () => {
   stubOnly(outline.core_questions.length >= 1, "分块核心问题保留");
 });
 
+test("核心纲要注入命中的课程术语", async () => {
+  const doc = await P.generateDocument("测试视频", items, COURSE);
+  const orig = win.kebanLLM.chat;
+  let captured = "";
+  const outlineJson = {
+    one_sentence_summary: "测试概括",
+    course_position: { description: "unknown", source_type: "inferred", confidence: "low" },
+    core_questions: [
+      { question_id: "q001", question: "问题", importance: "primary", source_type: "explicit", paragraph_ids: ["p001"] },
+    ],
+    argument_structure: {
+      structure_origin: "inferred",
+      description: "结构",
+      nodes: [
+        {
+          node_id: "n001",
+          title: "节点",
+          content: "内容",
+          node_type: "argument",
+          source_type: "explicit",
+          relation_to_previous: "sequence",
+          paragraph_ids: ["p001"],
+        },
+      ],
+    },
+    key_concepts: [],
+    key_judgments: [],
+    misunderstanding_points: [],
+    quality_report: { invented_structure: false, unresolved_items: [] },
+  };
+  win.kebanLLM.chat = async (system, user) => {
+    captured = user;
+    return JSON.stringify(outlineJson);
+  };
+  try {
+    const glossary = [{ id: "g1", term: "黑格尔", aliases: ["黑格"], explanation: "哲学家", status: "confirmed" }];
+    await P.generateOutline("测试视频", doc.segments, COURSE, { glossary });
+    assert.ok(captured.includes("本课程已确认术语"));
+    assert.ok(captured.includes("- [g1] 黑格尔（黑格）：哲学家"));
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
+test("discipline_context.evidence 规整为对象数组", () => {
+  const rawItems = [
+    { t: 0, text: "那么" },
+    { t: 5, text: "黑格尔法哲学批判" },
+    { t: 10, text: "莱茵报" },
+  ];
+  const out = P.normalizeGlossaryEvidence(
+    ["s0001", "随手记的引文", { bvid: "BV1", cid: 2, t: 3, quote: "q", extra: 1 }],
+    { bvid: "BV1", cid: "11", items: rawItems },
+  );
+  assert.deepEqual(out, [
+    { bvid: "BV1", cid: "11", t: 5, quote: "黑格尔法哲学批判" },
+    { quote: "随手记的引文" },
+    { bvid: "BV1", cid: "2", t: 3, quote: "q" },
+  ]);
+});
+
 test("无文稿时不再生成纲要", async () => {
   await assert.rejects(() => P.generateOutline("测试视频", null, COURSE), /需先生成精读文稿/);
 });

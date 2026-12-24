@@ -43,6 +43,10 @@
   let cloudUpdateInfo = null;
   let interactedSinceRefresh = false;
   let ignoreScrollUntil = 0;
+  let explicitLogout = false;
+  let mergeResolve = null;
+  let syncStatusTimer = null;
+  let syncState = { keys: [], titles: {}, dirty: [], failed: {}, pendingKeys: [], failedKeys: [], hasTab: false };
 
   const el = (id) => document.getElementById(id);
   const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
@@ -219,6 +223,134 @@
     } catch {
       /* 检查更新失败忽略 */
     }
+  }
+
+  // ---------- 同步状态（已同步 / 待同步 / 失败）与当前集「未同步」标记 ----------
+  function scheduleSyncStatusRefresh() {
+    clearTimeout(syncStatusTimer);
+    syncStatusTimer = setTimeout(() => refreshSyncStatus(), 150);
+  }
+
+  async function refreshSyncStatus() {
+    if (!account.user) {
+      syncState = { keys: [], titles: {}, dirty: [], failed: {}, pendingKeys: [], failedKeys: [], hasTab: false };
+      renderSyncStatus();
+      updateSyncBadge();
+      return;
+    }
+    const { keban_dirty = [], keban_sync_failed = {} } = await chrome.storage.local.get([
+      "keban_dirty",
+      "keban_sync_failed",
+    ]);
+    const r = await sendToBilibiliTab({ type: "GET_SYNC_STATUS" });
+    const keys = r?.ok && Array.isArray(r.keys) ? r.keys : [];
+    const titles = r?.ok && r.titles ? r.titles : {};
+    const localSet = new Set(keys);
+    const dirty = Array.isArray(keban_dirty) ? keban_dirty : [];
+    const failed = keban_sync_failed && typeof keban_sync_failed === "object" ? keban_sync_failed : {};
+    const pendingKeys = dirty.filter((k) => localSet.has(k));
+    const failedKeys = Object.keys(failed).filter((k) => localSet.has(k));
+    syncState = { keys, titles, dirty, failed, pendingKeys, failedKeys, hasTab: !!r?.ok };
+    renderSyncStatus();
+    updateSyncBadge();
+  }
+
+  function renderSyncStatus() {
+    const statusEl = el("accSyncStatus");
+    const failedEl = el("accSyncFailed");
+    if (!statusEl || !failedEl) return;
+    if (!account.user) {
+      statusEl.style.display = "none";
+      statusEl.textContent = "";
+      failedEl.style.display = "none";
+      failedEl.innerHTML = "";
+      return;
+    }
+    statusEl.style.display = "block";
+    if (!syncState.hasTab) {
+      statusEl.textContent = "打开任意 B 站页面后查看同步状态";
+      failedEl.style.display = "none";
+      failedEl.innerHTML = "";
+      return;
+    }
+    const pending = syncState.pendingKeys.length;
+    const failedN = syncState.failedKeys.length;
+    const synced = Math.max(0, syncState.keys.length - new Set([...syncState.pendingKeys, ...syncState.failedKeys]).size);
+    let text = `已同步 ${synced} 集`;
+    if (pending) text += ` · 待同步 ${pending} 集`;
+    if (failedN) text += ` · 失败 ${failedN} 集`;
+    statusEl.textContent = text;
+    if (!failedN) {
+      failedEl.style.display = "none";
+      failedEl.innerHTML = "";
+      return;
+    }
+    failedEl.style.display = "block";
+    const rows = syncState.failedKeys
+      .map((key) => {
+        const title = syncState.titles[key] || key;
+        const err = syncState.failed[key]?.error || "同步失败";
+        return `<div class="acc-fail-row"><div class="acc-fail-meta"><div class="acc-fail-title">${escHtml(title)}</div><div class="acc-fail-err">${escHtml(err)}</div></div><button class="watch" data-retry-key="${escHtml(key)}" type="button">重试</button></div>`;
+      })
+      .join("");
+    failedEl.innerHTML = `<div class="acc-fail-head"><span>同步失败</span><button class="watch" id="retryAllFailed" type="button">重试全部</button></div>${rows}`;
+  }
+
+  function updateSyncBadge() {
+    const badge = el("syncBadge");
+    if (!badge) return;
+    const key = lastInfo ? `${lastInfo.bvid}:${lastInfo.cid}` : null;
+    const show = !!(account.user && key && (syncState.dirty.includes(key) || syncState.failed[key]));
+    badge.style.display = show ? "" : "none";
+  }
+
+  function updateAutoSyncNote() {
+    const note = el("autoSyncNote");
+    if (!note) return;
+    note.style.display = el("autoSyncToggle").checked ? "none" : "block";
+  }
+
+  async function markSyncSuccess(keys) {
+    const { keban_dirty = [], keban_sync_failed = {} } = await chrome.storage.local.get([
+      "keban_dirty",
+      "keban_sync_failed",
+    ]);
+    const remove = new Set(keys);
+    const nextFailed = { ...(keban_sync_failed || {}) };
+    for (const k of keys) delete nextFailed[k];
+    await chrome.storage.local.set({
+      keban_dirty: (keban_dirty || []).filter((k) => !remove.has(k)),
+      keban_sync_failed: nextFailed,
+    });
+  }
+
+  async function markSyncFailed(key, error) {
+    const { keban_dirty = [], keban_sync_failed = {} } = await chrome.storage.local.get([
+      "keban_dirty",
+      "keban_sync_failed",
+    ]);
+    await chrome.storage.local.set({
+      keban_dirty: (keban_dirty || []).filter((k) => k !== key),
+      keban_sync_failed: { ...(keban_sync_failed || {}), [key]: { error: error || "同步失败", at: Date.now() } },
+    });
+  }
+
+  async function clearSyncFailed(key) {
+    const { keban_sync_failed = {} } = await chrome.storage.local.get("keban_sync_failed");
+    if (!keban_sync_failed || !(key in keban_sync_failed)) return;
+    const next = { ...keban_sync_failed };
+    delete next[key];
+    await chrome.storage.local.set({ keban_sync_failed: next });
+  }
+
+  async function retrySyncKeys(keys) {
+    if (!keys.length) return { ok: true, fail: 0 };
+    el("status").textContent = "正在同步未同步内容…";
+    const r = await sendToBilibiliTab({ type: "SYNC_KEYS", keys });
+    if (!r?.ok) el("status").textContent = r?.error || "同步失败";
+    else el("status").textContent = r.failed ? `仍有 ${r.failed} 集未同步` : "同步完成";
+    await refreshSyncStatus();
+    return r;
   }
 
   async function fetchProgressWithDownlink(info) {
@@ -457,6 +589,8 @@
     }
     if (authExpired) el("status").textContent = "登录已过期，请重新登录";
     render();
+    updateSyncBadge();
+    scheduleSyncStatusRefresh();
     if (pageReady && account.user && lastInfo) void checkCloudUpdate(lastInfo);
   }
 
@@ -592,7 +726,7 @@
         </div>`;
       })
       .join("");
-    return `<div class="glossary-panel"><div class="glossary-head">本课术语表 · ${glossaryEntries.length} 条 <button class="watch" id="addGlossary" type="button">+ 添加</button></div>${items}</div>`;
+    return `<div class="glossary-panel"><div class="glossary-head">本课术语表 · ${glossaryEntries.length} 条 <button class="watch" id="addGlossary" type="button">+ 添加</button> <button class="watch" id="refreshGlossary" type="button">刷新平台表</button></div>${items}</div>`;
   }
 
   function docSegmentsHtml() {
@@ -943,7 +1077,7 @@
       ${outlineEditHtml(outlineDraft)}`;
     }
     return `
-      <div class="card-meta">AI 提炼 · 点击「观看」定位${fromPublic.outline ? " · 来源：公开版" : ""}${outlineStale ? ' <span class="stale-mark">待更新</span>' : ""}${outlineManuallyEdited ? ' <span class="stale-mark">已手动修改</span>' : ""} <button class="btn" id="editOutline" type="button">编辑</button> <button class="btn" id="regenContent" data-gen="outline" type="button">刷新纲要</button> ${hasPrevious ? '<button class="btn" id="restorePrevious" type="button">恢复上一版</button>' : ""} <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
+      <div class="card-meta">AI 提炼 · 点击「观看」定位${fromPublic.outline ? " · 来源：公开版" : ""}${outlineStale ? ' <span class="stale-mark">待更新</span>' : ""}${outlineManuallyEdited ? ' <span class="stale-mark">已手动修改</span>' : ""} <button class="btn" id="editOutline" type="button">编辑</button> <button class="btn" id="regenContent" data-gen="outline" type="button">重新生成纲要</button> ${hasPrevious ? '<button class="btn" id="restorePrevious" type="button">恢复上一版</button>' : ""} <button class="btn" id="exportOutline" type="button">导出 Markdown</button></div>
       ${outlineStructuredHtml(outlineNodes)}`;
   }
 
@@ -1108,6 +1242,8 @@
       el("accPassword").value = "";
       el("accCode").value = "";
       renderAccount();
+      await maybeAskMerge();
+      await refresh();
     } catch (e) {
       el("accHint").textContent = e.message;
     } finally {
@@ -1128,8 +1264,118 @@
     }
     chrome.storage.local.get("keban_auto_sync").then(({ keban_auto_sync }) => {
       el("autoSyncToggle").checked = keban_auto_sync !== false;
+      updateAutoSyncNote();
     });
     render();
+    refreshSyncStatus();
+  }
+
+  function askMerge(count) {
+    return new Promise((resolve) => {
+      mergeResolve = resolve;
+      el("mergeCount").textContent = String(count);
+      el("mergeMask").style.display = "flex";
+    });
+  }
+
+  async function maybeAskMerge() {
+    if (!account.user) return;
+    const { keban_anon_prompt_done } = await chrome.storage.local.get("keban_anon_prompt_done");
+    if (keban_anon_prompt_done) return;
+    const r = await sendToBilibiliTab({ type: "GET_ANON_CONTENT" });
+    if (!r?.ok || !r.count) return;
+    const choice = await askMerge(r.count);
+    if (choice === "decline") {
+      await chrome.storage.local.set({ keban_anon_prompt_done: true });
+      return;
+    }
+    const m = await sendToBilibiliTab({ type: "MERGE_ANON_CONTENT" });
+    if (m?.ok) {
+      await chrome.storage.local.set({ keban_anon_prompt_done: true });
+      el("status").textContent = `已并入 ${m.count} 集，正在同步…`;
+    } else {
+      el("status").textContent = (m && m.error) || "并入失败";
+    }
+  }
+
+  function pendingSyncKeys() {
+    return syncState.hasTab
+      ? Array.from(new Set([...syncState.pendingKeys, ...syncState.failedKeys]))
+      : Array.from(new Set([...syncState.dirty, ...Object.keys(syncState.failed)]));
+  }
+
+  async function handleLogoutClick() {
+    if (!account.user) return;
+    await refreshSyncStatus();
+    const pending = pendingSyncKeys();
+    if (!pending.length) return logoutAndClear();
+    el("logoutTitle").textContent = `还有 ${pending.length} 集未同步`;
+    el("logoutText").textContent =
+      "退出登录默认会清掉本机的课程内容，只保留 API Key 等设置。\n\n选择「传完再退」会先上传未同步内容；选择「仍然退出、保留本机内容」会保留本机数据，换账号登录后不会看到或上传这些内容。";
+    el("logoutMask").style.display = "flex";
+  }
+
+  async function logoutAfterSync() {
+    const keys = pendingSyncKeys();
+    if (!keys.length) return logoutAndClear();
+    el("status").textContent = "正在上传未同步内容…";
+    const r = await sendToBilibiliTab({ type: "SYNC_KEYS", keys });
+    if (r?.ok && !r.failed) return logoutAndClear();
+    el("status").textContent = r?.unauthorized
+      ? "登录已过期，请重新登录"
+      : `仍有 ${r?.failed || keys.length} 集未同步，已取消退出`;
+    await refreshSyncStatus();
+  }
+
+  async function logoutAndKeep() {
+    explicitLogout = true;
+    setTimeout(() => {
+      explicitLogout = false;
+    }, 1500);
+    await chrome.storage.local.remove(["keban_token", "keban_user", "keban_auth_expired"]);
+    account.user = null;
+    authExpired = false;
+    el("accountCard").style.display = "none";
+    lastInfo = null;
+    renderAccount();
+    await refresh();
+    el("status").textContent = "已退出登录，本机内容已保留";
+  }
+
+  async function logoutAndClear() {
+    explicitLogout = true;
+    setTimeout(() => {
+      explicitLogout = false;
+    }, 1500);
+    const r = await sendToBilibiliTab({ type: "CLEAR_LOCAL_CONTENT" });
+    await chrome.storage.local.remove([
+      "keban_token",
+      "keban_user",
+      "keban_auth_expired",
+      "keban_dirty",
+      "keban_sync_failed",
+      "keban_synced_user",
+      "keban_synced_users",
+      "keban_clear_pending",
+    ]);
+    if (!r?.ok) await chrome.storage.local.set({ keban_clear_pending: true });
+    account.user = null;
+    authExpired = false;
+    el("accountCard").style.display = "none";
+    lastInfo = null;
+    subs = [];
+    docSegments = null;
+    outlineNodes = null;
+    corrections = [];
+    unresolved = [];
+    glossaryEntries = [];
+    docStale = false;
+    docStaleIgnored = false;
+    outlineStale = false;
+    hasPrevious = false;
+    renderAccount();
+    await refresh();
+    el("status").textContent = "已退出登录，本机课程内容已清除";
   }
 
   // 全量同步：把本地缓存的所有视频内容一次性上传（批量场景直接覆盖云端版本）
@@ -1175,6 +1421,8 @@
       }
       let ok = 0;
       let fail = 0;
+      let conflict = 0;
+      let unauthorized = false;
       for (const [i, key] of keys.entries()) {
         const [bvid, cid] = key.split(":");
         if (!bvid || !cid || bvid === "undefined" || cid === "undefined") continue;
@@ -1199,6 +1447,7 @@
             ? (info.sortOrder ?? null)
             : null;
         const cover_url = sameBvid || ep ? info.cover || null : null;
+        btn.textContent = `正在同步 ${i + 1}/${keys.length}…`;
         el("status").textContent = `正在同步 ${i + 1}/${keys.length}…`;
         const version =
           Math.max(rec.subtitle?.version || 0, rec.document?.version || 0, rec.outline?.version || 0) || Date.now();
@@ -1212,23 +1461,49 @@
           cover_url,
           contents,
         });
-        if (res?.ok && res.status === 200) ok++;
-        else fail++;
+        if (res?.ok && res.status === 200) {
+          ok++;
+          await markSyncSuccess([key]);
+        } else if (res?.ok && res.status === 409) {
+          fail++;
+          conflict++;
+          await clearSyncFailed(key);
+        } else if (res?.ok && res.status === 401) {
+          fail++;
+          unauthorized = true;
+          await chrome.storage.local.remove(["keban_token", "keban_user"]);
+          await chrome.storage.local.set({ keban_auth_expired: true });
+          break;
+        } else {
+          fail++;
+          await markSyncFailed(key, res?.error || `同步失败（${res?.status || "网络错误"}）`);
+        }
       }
-      const progressMap = r.progress || {};
-      for (const [key, pg] of Object.entries(progressMap)) {
-        if (!pg?.paragraph_id) continue;
-        const [bvid, cid] = key.split(":");
-        if (!bvid || !cid || bvid === "undefined" || cid === "undefined") continue;
-        await cloudApi("POST", `/keban/videos/${bvid}/${cid}/progress`, {
-          paragraph_id: pg.paragraph_id,
-          at: pg.at,
-        });
+      if (!unauthorized) {
+        const progressMap = r.progress || {};
+        for (const [key, pg] of Object.entries(progressMap)) {
+          if (!pg?.paragraph_id) continue;
+          const [bvid, cid] = key.split(":");
+          if (!bvid || !cid || bvid === "undefined" || cid === "undefined") continue;
+          await cloudApi("POST", `/keban/videos/${bvid}/${cid}/progress`, {
+            paragraph_id: pg.paragraph_id,
+            at: pg.at,
+          });
+        }
       }
-      el("status").textContent = `同步完成：成功 ${ok} 个${fail ? `，失败 ${fail} 个` : ""}`;
+      if (unauthorized) {
+        el("status").textContent = "登录已过期，请重新登录";
+      } else {
+        let msg = `同步完成：成功 ${ok} 集`;
+        if (fail) msg += `，失败 ${fail} 集`;
+        if (conflict) msg += `（${conflict} 集云端也有更新，请打开那一集选择用云端的）`;
+        el("status").textContent = msg;
+      }
     } finally {
       syncing = false;
       btn.disabled = false;
+      btn.textContent = "同步全部本地内容到云端";
+      await refreshSyncStatus();
     }
   }
 
@@ -1326,7 +1601,7 @@
     if (outlineManuallyEdited && outlineNodes) {
       openConfirm({
         title: "覆盖手动修改",
-        text: "刷新纲要将覆盖你手动修改的核心纲要，是否继续？",
+        text: "重新生成纲要将覆盖你手动修改的核心纲要，是否继续？",
         okText: "继续生成",
         onOk: () => runOutlineGeneration(),
       });
@@ -1467,15 +1742,33 @@
     else el("status").textContent = "未在字幕中找到对应行，可直接编辑文稿";
   }
 
+  async function refreshGlossary() {
+    el("status").textContent = "正在刷新平台术语表…";
+    const r = await send({ type: "REFRESH_GLOSSARY" });
+    if (r?.ok) {
+      glossaryEntries = Array.isArray(r.entries) ? r.entries : glossaryEntries;
+      el("status").textContent =
+        r.added || r.updated
+          ? `平台术语表已刷新（新增 ${r.added || 0} 条，更新 ${r.updated || 0} 条）`
+          : "平台术语表已是最新";
+      render();
+    } else {
+      el("status").textContent = (r && r.error) || "刷新失败";
+    }
+  }
+
   function openEditModal(state) {
     editState = state;
     el("editCandidates").innerHTML = "";
     el("editField1").style.display = "none";
     el("editField2").style.display = "none";
+    el("editField3").style.display = "none";
     el("editLabel1").textContent = "";
     el("editLabel2").textContent = "";
+    el("editLabel3").textContent = "";
     el("editInput").placeholder = "";
     el("editInput2").placeholder = "";
+    el("editInput3").placeholder = "";
     el("editInput").rows = 3;
     el("editSave").style.display = "none";
     el("editMeta").textContent = "";
@@ -1519,6 +1812,10 @@
       el("editLabel2").textContent = "解释（可选）";
       el("editInput2").placeholder = "解释（可选）";
       el("editInput2").value = entry ? entry.explanation || "" : "";
+      el("editField3").style.display = "";
+      el("editLabel3").textContent = "别名（可选，逗号分隔）";
+      el("editInput3").placeholder = "别名1，别名2";
+      el("editInput3").value = entry && Array.isArray(entry.aliases) ? entry.aliases.join("，") : "";
       el("editSave").style.display = "";
     } else if (state.mode === "candidates") {
       el("editTitle").textContent = "选择要修改的字幕行";
@@ -1563,6 +1860,7 @@
         id: editState.id || null,
         term,
         explanation: el("editInput2").value.trim(),
+        aliases: el("editInput3").value.trim(),
       });
       if (r?.ok) {
         glossaryEntries = Array.isArray(r.entries) ? r.entries : glossaryEntries;
@@ -1925,6 +2223,10 @@
       openEditModal({ mode: "glossary", id: null });
       return;
     }
+    if (e.target.closest("#refreshGlossary")) {
+      refreshGlossary();
+      return;
+    }
     if (e.target.closest("#editOutline")) {
       startOutlineEdit();
       return;
@@ -1964,11 +2266,25 @@
     if (e.target.closest("#exportOutline")) exportOutlineMarkdown();
     if (e.target.closest("#exportSrt")) exportSrt();
     if (e.target.closest("#syncAll")) syncAllToCloud();
+    const retryKeyBtn = e.target.closest("[data-retry-key]");
+    if (retryKeyBtn) {
+      retrySyncKeys([retryKeyBtn.dataset.retryKey]);
+      return;
+    }
+    if (e.target.closest("#retryAllFailed")) {
+      retrySyncKeys([...syncState.failedKeys]);
+      return;
+    }
     if (e.target.closest("#reloadPage")) {
       el("status").textContent = "正在刷新…";
       chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
         if (tab?.id) chrome.tabs.reload(tab.id);
       });
+    }
+    if (e.target.closest("#statusSettings")) {
+      if (chrome.runtime.openOptionsPage) chrome.runtime.openOptionsPage();
+      else chrome.tabs.create({ url: chrome.runtime.getURL("options.html") });
+      return;
     }
     if (e.target.closest("#accountBtn")) {
       const card = el("accountCard");
@@ -1983,10 +2299,36 @@
     if (e.target.closest("#accSendCode")) sendLoginCode();
     if (e.target.closest("#accSubmit")) submitAccount();
     if (e.target.closest("#accLogout")) {
-      chrome.storage.local.remove(["keban_token", "keban_user"]);
-      account.user = null;
-      el("accountCard").style.display = "none";
-      renderAccount();
+      handleLogoutClick();
+      return;
+    }
+    if (e.target.closest("#logoutCancel")) {
+      el("logoutMask").style.display = "none";
+      return;
+    }
+    if (e.target.closest("#logoutKeep")) {
+      el("logoutMask").style.display = "none";
+      logoutAndKeep();
+      return;
+    }
+    if (e.target.closest("#logoutSync")) {
+      el("logoutMask").style.display = "none";
+      logoutAfterSync();
+      return;
+    }
+    if (e.target.closest("#mergeAccept")) {
+      el("mergeMask").style.display = "none";
+      const resolve = mergeResolve;
+      mergeResolve = null;
+      if (resolve) resolve("merge");
+      return;
+    }
+    if (e.target.closest("#mergeDecline")) {
+      el("mergeMask").style.display = "none";
+      const resolve = mergeResolve;
+      mergeResolve = null;
+      if (resolve) resolve("decline");
+      return;
     }
   });
 
@@ -2046,6 +2388,7 @@
   });
   el("autoSyncToggle").addEventListener("change", (e) => {
     chrome.storage.local.set({ keban_auto_sync: e.target.checked });
+    updateAutoSyncNote();
   });
   // ---------- 轮询：分集切换检测 + 播放同步 ----------
   // 按播放时间定位文稿段落；只切换 class 不重渲染，避免打断展开状态
@@ -2164,16 +2507,41 @@
     persistProgress(snapshotProgress());
   });
 
+  // 缺少 API Key 时在头部显示「去设置」入口
+  function syncStatusSettingsButton() {
+    const btn = el("statusSettings");
+    const statusEl = el("status");
+    if (!btn || !statusEl) return;
+    btn.style.display = statusEl.textContent.includes("未配置 API Key") ? "" : "none";
+  }
+  new MutationObserver(syncStatusSettingsButton).observe(el("status"), {
+    childList: true,
+    characterData: true,
+    subtree: true,
+  });
+
   // ---------- 初始化 ----------
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== "local" || !changes.keban_token) return;
+    if (area !== "local") return;
+    if (changes.keban_auto_sync) {
+      el("autoSyncToggle").checked = changes.keban_auto_sync.newValue !== false;
+      updateAutoSyncNote();
+    }
+    if (changes.keban_dirty || changes.keban_sync_failed) scheduleSyncStatusRefresh();
+    if (!changes.keban_token) return;
     if (!changes.keban_token.newValue) {
+      if (explicitLogout) {
+        explicitLogout = false;
+        return;
+      }
       account.user = null;
       authExpired = true;
       el("status").textContent = "登录已过期，请重新登录";
       renderAccount();
+      refreshSyncStatus();
     } else {
       authExpired = false;
+      scheduleSyncStatusRefresh();
     }
   });
   (async () => {
@@ -2181,6 +2549,7 @@
     if (saved.layout === "A") layout = "A";
     await initAccount();
     renderAccount();
+    if (account.user) await maybeAskMerge();
     refresh();
   })();
 })();
