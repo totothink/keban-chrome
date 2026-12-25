@@ -81,6 +81,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case "RESTORE_PREVIOUS":
       case "CHECK_CLOUD_UPDATE":
       case "APPLY_CLOUD_UPDATE":
+      case "RESOLVE_CONFLICT":
       case "GET_OUTLINE":
       case "UPLOAD_SUBTITLE":
       case "CONFIRM_CORRECTION":

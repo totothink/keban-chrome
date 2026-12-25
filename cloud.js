@@ -6,10 +6,13 @@
   }
 
   // 按类型拉取云端内容：私人 404/空 → 公开 → 都没有返回 {ok:false}
-  async function fetchCloudContents(bvid, cid, types) {
-    const priv = await cloudApi("GET", `/keban/videos/${bvid}/${cid}`, null, true);
-    if (priv?.ok && priv.status === 200 && priv.data?.contents && Object.keys(priv.data.contents).length) {
-      return { ok: true, contents: pickTypes(priv.data.contents, types), fromPublic: false };
+  // includePrivate=false 时只读公开库（自动同步关闭时本地缺失不拉私人云端）
+  async function fetchCloudContents(bvid, cid, types, { includePrivate = true } = {}) {
+    if (includePrivate) {
+      const priv = await cloudApi("GET", `/keban/videos/${bvid}/${cid}`, null, true);
+      if (priv?.ok && priv.status === 200 && priv.data?.contents && Object.keys(priv.data.contents).length) {
+        return { ok: true, contents: pickTypes(priv.data.contents, types), fromPublic: false };
+      }
     }
     const pub = await cloudApi("GET", `/keban/public/${bvid}/${cid}?types=${types.join(",")}`, null, false);
     if (pub?.ok && pub.status === 200 && pub.data && Object.keys(pub.data).length) {

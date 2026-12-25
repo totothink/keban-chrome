@@ -340,7 +340,7 @@
   }
 
   async function pushGlossary(courseKey, entries) {
-    if (!window.kebanCloud) return;
+    if (!window.kebanCloud || !(await autoSyncEnabled())) return;
     try {
       await window.kebanCloud.cloudApi("PUT", "/keban/glossary", { course_key: courseKey, entries }, true);
     } catch {
@@ -357,7 +357,7 @@
       return { courseKey, entries: rec.entries };
     }
     let entries = null;
-    if (window.kebanCloud) {
+    if (window.kebanCloud && (await autoSyncEnabled())) {
       try {
         const priv = await window.kebanCloud.cloudApi(
           "GET",
@@ -433,25 +433,6 @@
       }) ||
       null
     );
-  }
-
-  function sameCloudContent(cloud, sub, doc, ana) {
-    const eq = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-    const local = {
-      subtitle: sub?.items?.length ? { items: sub.items } : null,
-      document: doc?.segments?.length ? { segments: doc.segments, meta: doc.meta || {} } : null,
-      outline: ana?.nodes && !Array.isArray(ana.nodes) ? ana.nodes : null,
-    };
-    for (const type of ["subtitle", "document", "outline"]) {
-      const c = cloud?.[type]?.content || null;
-      const l = local[type];
-      if (!c && !l) continue;
-      if (!c || !l) return false;
-      if (type === "subtitle" && !eq(c.items, l.items)) return false;
-      if (type === "document" && (!eq(c.segments, l.segments) || !eq(c.meta || {}, l.meta))) return false;
-      if (type === "outline" && !eq(normalizeOutlineContent(c), l)) return false;
-    }
-    return true;
   }
 
   // D8：文稿单独落库（重生成前先存整组上一版，由 savePrevious 在已有内容时生效）
@@ -967,8 +948,7 @@
         }
         case "GET_SYNC_STATUS": {
           if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
-          const titles = await window.kebanDB.listContentTitles();
-          return sendResponse({ ok: true, keys: Object.keys(titles), titles });
+          return sendResponse({ ok: true, ...(await computeSyncStatus()) });
         }
         case "GET_ANON_CONTENT": {
           if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
@@ -996,7 +976,7 @@
         }
         case "SYNC_KEYS": {
           try {
-            return sendResponse(await syncKeys(msg.keys || []));
+            return sendResponse(await syncKeys(msg.keys || [], { reportSeries: msg.reportSeries !== false }));
           } catch (e) {
             return sendResponse({ ok: false, error: e.message });
           }
@@ -1039,17 +1019,20 @@
             }
             // 三级链第 2、3 级：云端私人 → 云端公开
             if (window.kebanCloud) {
-              const cloud = await window.kebanCloud.fetchCloudContents(info.bvid, info.cid, ["subtitle"]);
+              const cloud = await window.kebanCloud.fetchCloudContents(info.bvid, info.cid, ["subtitle"], {
+                includePrivate: await autoSyncEnabled(),
+              });
               const sub = cloud?.ok && cloud.contents.subtitle;
               const items = (sub?.content && sub.content.items) || [];
               if (items.length) {
                 subsCache = items;
                 if (window.kebanDB) {
-                  await window.kebanDB.saveSubtitle(key, sub.content.source || "cloud", items, !!cloud.fromPublic, info.part, !cloud.fromPublic, {
+                  await window.kebanDB.saveSubtitle(key, sub.content.source || "platform_ai", items, !!cloud.fromPublic, info.part, !cloud.fromPublic, {
                     qualityStatus: "ready",
                     suspects: [],
                     version: sub.version,
                   });
+                  if (!cloud.fromPublic) await confirmCloudItem(key, "subtitle", sub.version, sub.content);
                 }
                 return sendResponse({
                   ok: true,
@@ -1106,7 +1089,9 @@
             });
           }
           if (window.kebanCloud) {
-            const cloud = await window.kebanCloud.fetchCloudContents(info.bvid, info.cid, ["document"]);
+            const cloud = await window.kebanCloud.fetchCloudContents(info.bvid, info.cid, ["document"], {
+              includePrivate: await autoSyncEnabled(),
+            });
             const d = cloud?.ok && cloud.contents.document;
             const segments = (d?.content && d.content.segments) || [];
             if (segments.length) {
@@ -1126,6 +1111,7 @@
                   !cloud.fromPublic,
                   { version: d.version },
                 );
+                if (!cloud.fromPublic) await confirmCloudItem(key, "document", d.version, d.content);
               }
               return sendResponse({
                 ok: true,
@@ -1158,12 +1144,15 @@
             });
           }
           if (window.kebanCloud) {
-            const cloud = await window.kebanCloud.fetchCloudContents(info.bvid, info.cid, ["outline"]);
+            const cloud = await window.kebanCloud.fetchCloudContents(info.bvid, info.cid, ["outline"], {
+              includePrivate: await autoSyncEnabled(),
+            });
             const o = cloud?.ok && cloud.contents.outline;
             const nodes = normalizeOutlineContent(o?.content);
             if (nodes && !Array.isArray(nodes)) {
               if (window.kebanDB) {
                 await window.kebanDB.saveAnalysis(key, nodes, !!cloud.fromPublic, info.part, !cloud.fromPublic, null, o.version);
+                if (!cloud.fromPublic) await confirmCloudItem(key, "outline", o.version, o.content);
               }
               return sendResponse({ ok: true, nodes, fromPublic: !!cloud.fromPublic, manuallyEdited: false, hasPrevious: false });
             }
@@ -1199,70 +1188,69 @@
         case "CHECK_CLOUD_UPDATE": {
           const info = await getPageInfo();
           if (!info.ok) return sendResponse(info);
-          const key = videoKey(info);
           if (!window.kebanCloud || !window.kebanDB) return sendResponse({ ok: false });
-          const priv = await window.kebanCloud.cloudApi("GET", `/keban/videos/${info.bvid}/${info.cid}`, null, true);
-          if (!priv?.ok || priv.status !== 200) return sendResponse({ ok: false, status: priv?.status });
-          const cloud = priv.data?.contents || {};
-          const cloudMax = Math.max(0, ...Object.values(cloud).map((c) => Number(c?.version) || 0));
-          if (!cloudMax) return sendResponse({ ok: true, cloudNewer: false, localUnsynced: false });
-          const [sub, doc, ana] = await Promise.all([
-            window.kebanDB.getSubtitle(key),
-            window.kebanDB.getDocument(key),
-            window.kebanDB.getAnalysis(key),
-          ]);
-          const localMax = Math.max(
-            0,
-            sub?.items?.length ? Number(sub.version) || 0 : 0,
-            doc?.segments?.length ? Number(doc.version) || 0 : 0,
-            ana?.nodes && !Array.isArray(ana.nodes) ? Number(ana.version) || 0 : 0,
-          );
-          if (cloudMax > localMax && sameCloudContent(cloud, sub, doc, ana)) {
-            return sendResponse({ ok: true, cloudNewer: false, localUnsynced: false, cloudMax, localMax });
+          if (!(await autoSyncEnabled())) return sendResponse({ ok: true, disabled: true, updateTypes: [], conflictTypes: [] });
+          const key = videoKey(info);
+          const snap = await fetchCloudSnapshot(info.bvid, info.cid);
+          if (!snap.ok) return sendResponse({ ok: false, status: snap.status });
+          const payloads = await localItemPayloads(key);
+          const states = await window.kebanDB.getVideoSyncStates(key);
+          const updateTypes = [];
+          const conflictTypes = [];
+          const conflictInfo = {};
+          let hasUpload = false;
+          for (const type of ITEM_TYPES) {
+            const localPayload = payloads[type];
+            const cloud = snap.contents[type] || null;
+            const localHash = localPayload ? await window.kebanSync.hashContent(localPayload) : null;
+            const st = states[type] || {};
+            const action = window.kebanSync.decide({
+              localHash,
+              baseVersion: st.base_version || 0,
+              baseHash: st.base_hash || null,
+              cloudVersion: cloud?.version || 0,
+              cloudHash: cloud?.hash || null,
+            });
+            if (action === "in_sync") {
+              if (st.status === "failed" || st.status === "conflict") {
+                await markItemSynced(key, type, { baseVersion: cloud.version, hash: localHash });
+              }
+            } else if (action === "upload") {
+              if (st.status === "conflict") await clearItemConflict(key, type);
+              await addDirty(key);
+              hasUpload = true;
+            } else if (action === "confirm") {
+              await markItemSynced(key, type, { baseVersion: cloud.version, hash: localHash });
+            } else if (action === "download") {
+              if (st.status === "conflict") await clearItemConflict(key, type);
+              updateTypes.push(type);
+            } else if (action === "conflict") {
+              await markItemConflict(key, type, {
+                cloudVersion: cloud.version,
+                cloudHash: cloud.hash,
+                localHash,
+                cloudUpdatedAt: cloud.updated_at || null,
+              });
+              conflictTypes.push(type);
+              conflictInfo[type] = { cloud_version: cloud.version, cloud_updated_at: cloud.updated_at || null };
+            }
           }
-          const { [DIRTY_KEY]: dirty = [] } = await chrome.storage.local.get(DIRTY_KEY);
-          const localUnsynced = dirty.includes(key) || localMax > cloudMax;
-          return sendResponse({ ok: true, cloudNewer: cloudMax > localMax, localUnsynced, cloudMax, localMax });
+          if (hasUpload) scheduleAutoSync(500);
+          return sendResponse({ ok: true, updateTypes, conflictTypes, conflictInfo });
         }
         case "APPLY_CLOUD_UPDATE": {
           const info = await getPageInfo();
           if (!info.ok) return sendResponse(info);
-          const key = videoKey(info);
-          if (!window.kebanCloud || !window.kebanDB) return sendResponse({ ok: false, error: "云端不可用" });
-          const priv = await window.kebanCloud.cloudApi("GET", `/keban/videos/${info.bvid}/${info.cid}`, null, true);
-          if (!priv?.ok || priv.status !== 200) return sendResponse({ ok: false, error: "云端读取失败" });
-          const cloud = priv.data?.contents || {};
-          if (!Object.keys(cloud).length) return sendResponse({ ok: false, error: "云端无内容" });
-          await window.kebanDB.savePrevious(key);
-          if (cloud.subtitle?.content?.items?.length) {
-            await window.kebanDB.saveSubtitle(
-              key,
-              cloud.subtitle.content.source || "cloud",
-              cloud.subtitle.content.items,
-              false,
-              info.part,
-              true,
-              { qualityStatus: "ready", suspects: [], version: cloud.subtitle.version },
-            );
+          return sendResponse(await applyCloudTypes(info, Array.isArray(msg.types) ? msg.types : null));
+        }
+        case "RESOLVE_CONFLICT": {
+          const info = await getPageInfo();
+          if (!info.ok) return sendResponse(info);
+          try {
+            return sendResponse(await resolveConflict(info, msg.choice));
+          } catch (e) {
+            return sendResponse({ ok: false, error: e.message });
           }
-          if (cloud.document?.content?.segments?.length) {
-            await window.kebanDB.saveDocument(
-              key,
-              cloud.document.content.segments,
-              cloud.document.content.meta || {},
-              false,
-              info.part,
-              true,
-              { version: cloud.document.version },
-            );
-          }
-          const nodes = normalizeOutlineContent(cloud.outline?.content);
-          if (nodes && !Array.isArray(nodes)) {
-            await window.kebanDB.saveAnalysis(key, nodes, false, info.part, true, null, cloud.outline.version);
-          }
-          await removeDirty(key);
-          subsCache = cloud.subtitle?.content?.items || null;
-          return sendResponse({ ok: true });
         }
         case "CONFIRM_CORRECTION": {
           try {
@@ -1434,14 +1422,23 @@
     return true;
   });
 
-  // ---------- 自动同步云端：脏标记队列 + 防抖 flush ----------
+  // ---------- 同步引擎（ADR 0014）：共同基准版本 + 按资料独立条件更新 ----------
   const AUTO_SYNC_KEY = "keban_auto_sync"; // false = 关闭（默认开启）
-  const DIRTY_KEY = "keban_dirty"; // 待同步 videoKey 队列
-  const FAILED_KEY = "keban_sync_failed"; // 同步失败明细 { [videoKey]: { error, at } }
+  const DIRTY_KEY = "keban_dirty"; // 待检查同步的 videoKey 队列（待同步项由基准哈希判断）
   const SYNCED_USERS_KEY = "keban_synced_users"; // 已完成首次全量补传的账号
   const SYNCED_USER_KEY = "keban_synced_user"; // 旧版单账号标记（兼容迁移）
+  const ITEM_TYPES = ["subtitle", "document", "outline"];
   let autoSyncRunning = false;
   let autoSyncTimer = null;
+
+  async function autoSyncEnabled() {
+    const { [AUTO_SYNC_KEY]: v } = await chrome.storage.local.get(AUTO_SYNC_KEY);
+    return v !== false;
+  }
+
+  function itemKey(videoKey, type) {
+    return `${videoKey}:${type}`;
+  }
 
   async function addDirty(videoKey) {
     const { [DIRTY_KEY]: dirty = [] } = await chrome.storage.local.get(DIRTY_KEY);
@@ -1453,22 +1450,309 @@
     if (dirty.includes(videoKey)) await chrome.storage.local.set({ [DIRTY_KEY]: dirty.filter((k) => k !== videoKey) });
   }
 
-  async function addFailed(videoKey, error) {
-    const { [FAILED_KEY]: failed = {} } = await chrome.storage.local.get(FAILED_KEY);
-    await chrome.storage.local.set({ [FAILED_KEY]: { ...(failed || {}), [videoKey]: { error, at: Date.now() } } });
-  }
-
-  async function removeFailed(videoKey) {
-    const { [FAILED_KEY]: failed = {} } = await chrome.storage.local.get(FAILED_KEY);
-    if (!failed || !(videoKey in failed)) return;
-    const next = { ...failed };
-    delete next[videoKey];
-    await chrome.storage.local.set({ [FAILED_KEY]: next });
-  }
-
   function scheduleAutoSync(delay = 2500) {
     clearTimeout(autoSyncTimer);
     autoSyncTimer = setTimeout(() => flushAutoSync(), delay);
+  }
+
+  async function localItemPayloads(videoKey) {
+    const [sub, doc, ana] = await Promise.all([
+      window.kebanDB.getSubtitle(videoKey),
+      window.kebanDB.getDocument(videoKey),
+      window.kebanDB.getAnalysis(videoKey),
+    ]);
+    return {
+      subtitle: window.kebanSync.localPayload("subtitle", sub),
+      document: window.kebanSync.localPayload("document", doc),
+      outline: window.kebanSync.localPayload("outline", ana),
+    };
+  }
+
+  async function markItemSynced(videoKey, type, { baseVersion, hash }) {
+    await window.kebanDB.setSyncState(itemKey(videoKey, type), {
+      status: "synced",
+      base_version: Number(baseVersion) || 0,
+      base_hash: hash || null,
+      cloud_version: Number(baseVersion) || 0,
+      cloud_hash: hash || null,
+      cloud_updated_at: null,
+      error: null,
+    });
+  }
+
+  async function markItemConflict(videoKey, type, { cloudVersion, cloudHash, localHash, cloudUpdatedAt }) {
+    await window.kebanDB.setSyncState(itemKey(videoKey, type), {
+      status: "conflict",
+      cloud_version: Number(cloudVersion) || 0,
+      cloud_hash: cloudHash || null,
+      local_hash: localHash || null,
+      cloud_updated_at: cloudUpdatedAt || null,
+      error: null,
+    });
+  }
+
+  async function markItemFailed(videoKey, type, error) {
+    await window.kebanDB.setSyncState(itemKey(videoKey, type), { status: "failed", error: error || "同步失败" });
+  }
+
+  async function clearItemConflict(videoKey, type) {
+    await window.kebanDB.setSyncState(itemKey(videoKey, type), { status: "pending", error: null });
+  }
+
+  async function fetchCloudSnapshot(bvid, cid) {
+    const priv = await window.kebanCloud.cloudApi("GET", `/keban/videos/${bvid}/${cid}`, null, true);
+    if (!priv?.ok || priv.status !== 200) return { ok: false, status: priv?.status };
+    const contents = {};
+    for (const type of ITEM_TYPES) {
+      const c = priv.data?.contents?.[type];
+      if (!c) continue;
+      const payload = window.kebanSync.cloudPayload(type, c.content);
+      if (!payload) continue;
+      contents[type] = {
+        version: Number(c.version) || 0,
+        payload,
+        hash: await window.kebanSync.hashContent(payload),
+        updated_at: c.updated_at || null,
+      };
+    }
+    return { ok: true, contents };
+  }
+
+  // 从云端拉下来的私人内容：记下基准版本与哈希
+  async function confirmCloudItem(videoKey, type, version, content) {
+    const payload = window.kebanSync.cloudPayload(type, content);
+    if (!payload) return;
+    const hash = await window.kebanSync.hashContent(payload);
+    await markItemSynced(videoKey, type, { baseVersion: Number(version) || 0, hash });
+  }
+
+  async function applyCloudTypes(info, types) {
+    const key = videoKey(info);
+    if (!window.kebanCloud || !window.kebanDB) return { ok: false, error: "云端不可用" };
+    const snap = await fetchCloudSnapshot(info.bvid, info.cid);
+    if (!snap.ok) return { ok: false, error: "云端读取失败" };
+    const targets = (types && types.length ? types : ITEM_TYPES).filter((t) => snap.contents[t]);
+    if (!targets.length) return { ok: false, error: "云端无内容" };
+    await window.kebanDB.savePrevious(key);
+    for (const type of targets) {
+      const cloud = snap.contents[type];
+      if (type === "subtitle") {
+        await window.kebanDB.saveSubtitle(
+          key,
+          cloud.payload.source || "platform_ai",
+          cloud.payload.items,
+          false,
+          info.part,
+          true,
+          { qualityStatus: "ready", suspects: [], version: cloud.version },
+        );
+        subsCache = cloud.payload.items;
+      } else if (type === "document") {
+        await window.kebanDB.saveDocument(
+          key,
+          cloud.payload.segments,
+          cloud.payload.meta || {},
+          false,
+          info.part,
+          true,
+          { version: cloud.version },
+        );
+      } else if (type === "outline") {
+        await window.kebanDB.saveAnalysis(key, cloud.payload, false, info.part, true, null, cloud.version);
+      }
+      await markItemSynced(key, type, { baseVersion: cloud.version, hash: cloud.hash });
+    }
+    return { ok: true, applied: targets };
+  }
+
+  // 上传指定资料（按类型条件更新）；逐项回写基准 / 冲突 / 失败状态
+  async function uploadItems(key, bvid, cid, pageInfo, items) {
+    const [sub, doc, ana] = await Promise.all([
+      window.kebanDB.getSubtitle(key),
+      window.kebanDB.getDocument(key),
+      window.kebanDB.getAnalysis(key),
+    ]);
+    const title = sub?.title || doc?.title || ana?.title || null;
+    const { page, meta } = syncMetaFor(pageInfo, bvid, cid);
+    const r = await window.kebanCloud.cloudApi("POST", `/keban/videos/${bvid}/${cid}`, {
+      contents: items,
+      title,
+      page,
+      series_id: meta?.seriesId || null,
+      course_title: meta?.courseTitle || null,
+      sort_order: meta?.sortOrder ?? null,
+      cover_url: meta?.cover || null,
+    });
+    if (r?.ok && r.status === 401) return { ok: false, unauthorized: true, error: "登录已过期" };
+    if (!(r?.ok && r.status === 200)) return { ok: false, error: r?.error || `同步失败（${r?.status || "网络错误"}）` };
+    const results = r.data?.results || {};
+    const contents = r.data?.contents || {};
+    const out = { ok: true, applied: [], conflicts: [], failed: [] };
+    for (const [type, item] of Object.entries(items)) {
+      const res = results[type];
+      const localHash = await window.kebanSync.hashContent(item.content);
+      if (res?.status === "updated" || res?.status === "unchanged") {
+        const baseVersion = Number(res.version) || Number(contents[type]?.version) || 0;
+        await markItemSynced(key, type, { baseVersion, hash: localHash });
+        out.applied.push(type);
+      } else if (res?.status === "conflict") {
+        const cloudVersion = Number(res.version) || Number(contents[type]?.version) || 0;
+        const cloudPayload = window.kebanSync.cloudPayload(type, contents[type]?.content);
+        const cloudHash = cloudPayload ? await window.kebanSync.hashContent(cloudPayload) : null;
+        await markItemConflict(key, type, {
+          cloudVersion,
+          cloudHash,
+          localHash,
+          cloudUpdatedAt: contents[type]?.updated_at || null,
+        });
+        out.conflicts.push({ type, cloud_version: cloudVersion });
+      } else {
+        await markItemFailed(key, type, "云端未返回结果");
+        out.failed.push({ type, error: "云端未返回结果" });
+      }
+    }
+    return out;
+  }
+
+  async function pushProgress(key, bvid, cid) {
+    const progress = await window.kebanDB.getProgress(key);
+    if (!progress?.paragraph_id) return;
+    try {
+      await window.kebanCloud.cloudApi(
+        "POST",
+        `/keban/videos/${bvid}/${cid}/progress`,
+        { paragraph_id: progress.paragraph_id, at: progress.at },
+        true,
+      );
+    } catch {
+      /* 进度同步失败不阻塞内容同步 */
+    }
+  }
+
+  // 上传一集的待同步资料：只传本地有变化（哈希不同于基准）且未处于冲突的资料
+  async function syncVideo(key, pageInfo) {
+    if (!window.kebanDB || !window.kebanCloud) return { ok: false, error: "本地数据库或云端不可用" };
+    const [bvid, cid] = key.split(":");
+    if (!bvid || !cid || bvid === "undefined" || cid === "undefined") {
+      return { ok: true, empty: true, applied: 0, conflicts: 0, failed: 0 };
+    }
+    const payloads = await localItemPayloads(key);
+    const states = await window.kebanDB.getVideoSyncStates(key);
+    const items = {};
+    let conflictCount = 0;
+    for (const type of ITEM_TYPES) {
+      if (!payloads[type]) continue;
+      const st = states[type] || {};
+      if (st.status === "conflict") {
+        conflictCount++;
+        continue;
+      }
+      const hash = await window.kebanSync.hashContent(payloads[type]);
+      if (st.base_hash && st.base_hash === hash) {
+        if (st.status === "failed") await markItemSynced(key, type, { baseVersion: st.base_version || 0, hash });
+        continue;
+      }
+      items[type] = { base_version: st.base_version || 0, content: payloads[type] };
+    }
+    if (!Object.keys(items).length) {
+      return { ok: true, empty: !conflictCount, applied: 0, conflicts: conflictCount, failed: 0 };
+    }
+    const res = await uploadItems(key, bvid, cid, pageInfo, items);
+    if (res.unauthorized) return res;
+    if (!res.ok) {
+      for (const type of Object.keys(items)) await markItemFailed(key, type, res.error);
+      return { ok: false, error: res.error, applied: 0, conflicts: conflictCount, failed: Object.keys(items).length };
+    }
+    if (res.applied.length) await pushProgress(key, bvid, cid);
+    return {
+      ok: true,
+      applied: res.applied.length,
+      conflicts: conflictCount + res.conflicts.length,
+      failed: res.failed.length,
+      error: res.failed.length ? "部分资料同步失败" : null,
+    };
+  }
+
+  // 用户处理冲突：local = 用本地覆盖云端（带用户看到的云端版本做条件更新）；cloud = 拉云端替换本地
+  async function resolveConflict(info, choice) {
+    if (choice === "defer") return { ok: true, deferred: true, resolved: 0, stillConflict: [] };
+    const key = videoKey(info);
+    if (!window.kebanCloud || !window.kebanDB) return { ok: false, error: "云端不可用" };
+    const states = await window.kebanDB.getVideoSyncStates(key);
+    const conflictTypes = ITEM_TYPES.filter((t) => states[t]?.status === "conflict");
+    if (!conflictTypes.length) return { ok: true, resolved: 0, stillConflict: [] };
+    if (choice === "cloud") {
+      const res = await applyCloudTypes(info, conflictTypes);
+      if (!res.ok) return res;
+      const remaining = conflictTypes.filter((t) => !res.applied.includes(t));
+      for (const t of remaining) await clearItemConflict(key, t);
+      if (remaining.length) {
+        await addDirty(key);
+        scheduleAutoSync(500);
+      } else {
+        await removeDirty(key);
+      }
+      return { ok: true, resolved: res.applied.length, stillConflict: remaining };
+    }
+    const payloads = await localItemPayloads(key);
+    const items = {};
+    for (const type of conflictTypes) {
+      if (!payloads[type]) continue;
+      items[type] = {
+        base_version: states[type].cloud_version || states[type].base_version || 0,
+        content: payloads[type],
+      };
+    }
+    if (!Object.keys(items).length) return { ok: true, resolved: 0, stillConflict: conflictTypes };
+    const res = await uploadItems(key, info.bvid, info.cid, await currentPageInfo(), items);
+    if (res.unauthorized) {
+      await expireAuth();
+      return { ok: false, unauthorized: true, error: "登录已过期" };
+    }
+    if (!res.ok) return { ok: false, error: res.error || "同步失败" };
+    if (!res.conflicts.length && !res.failed.length) await removeDirty(key);
+    return {
+      ok: true,
+      resolved: res.applied.length,
+      stillConflict: res.conflicts.map((c) => c.type),
+      failed: res.failed.length,
+    };
+  }
+
+  function deriveItemStatus(localHash, state) {
+    if (state.status === "conflict") return "conflict";
+    const changed = !state.base_hash || state.base_hash !== localHash;
+    if (!changed) return "synced";
+    if (state.status === "failed" && state.error) return "failed";
+    return "pending";
+  }
+
+  async function computeSyncStatus() {
+    const videos = await window.kebanDB.listLatest();
+    const allStates = await window.kebanDB.listSyncStates();
+    const titles = await window.kebanDB.listContentTitles();
+    const out = {};
+    for (const key of Object.keys(videos)) {
+      const rec = videos[key];
+      const types = {};
+      for (const type of ITEM_TYPES) {
+        const payload = window.kebanSync.localPayload(type, rec[type]);
+        if (!payload) continue;
+        const hash = await window.kebanSync.hashContent(payload);
+        const st = allStates[itemKey(key, type)] || {};
+        types[type] = { status: deriveItemStatus(hash, st), error: st.error || null };
+      }
+      const vals = Object.values(types).map((x) => x.status);
+      const status = vals.includes("conflict")
+        ? "conflict"
+        : vals.includes("failed")
+          ? "failed"
+          : vals.includes("pending")
+            ? "pending"
+            : "synced";
+      out[key] = { status, types };
+    }
+    return { keys: Object.keys(videos), titles, videos: out };
   }
 
   // 当前页可提供分 P / 合集元数据；历史队列里的其他 bvid 没有元数据，仍可同步但不自动归课
@@ -1534,52 +1818,6 @@
     return { page: null, meta: null };
   }
 
-  // 上传单个视频的本地最新内容（只读取当前账号槽位）
-  async function syncOneVideo(key, page = null, meta = null) {
-    if (!window.kebanDB || !window.kebanCloud) return { ok: false, error: "本地数据库或云端不可用" };
-    const [bvid, cid] = key.split(":");
-    const [sub, doc, ana] = await Promise.all([
-      window.kebanDB.getSubtitle(key),
-      window.kebanDB.getDocument(key),
-      window.kebanDB.getAnalysis(key),
-    ]);
-    const contents = {};
-    if (sub?.items?.length) contents.subtitle = { items: sub.items, source: sub.source || "platform_ai" };
-    if (doc?.segments?.length) contents.document = { segments: doc.segments, meta: doc.meta || {} };
-    if (ana?.nodes && !Array.isArray(ana.nodes)) contents.outline = ana.nodes;
-    if (!Object.keys(contents).length) return { ok: true, empty: true };
-    const title = sub?.title || doc?.title || ana?.title || null;
-    // 最后改动时间 = 三类内容版本的最大值；上传后云端按同一时间戳比较早晚（D10）
-    const version = Math.max(sub?.version || 0, doc?.version || 0, ana?.version || 0) || Date.now();
-    const r = await window.kebanCloud.cloudApi("POST", `/keban/videos/${bvid}/${cid}`, {
-      version,
-      title,
-      page,
-      series_id: meta?.seriesId || null,
-      course_title: meta?.courseTitle || null,
-      sort_order: meta?.sortOrder ?? null,
-      cover_url: meta?.cover || null,
-      contents,
-    });
-    if (r?.ok && r.status === 409) return { ok: false, conflict: true, error: "云端也有更新" };
-    if (r?.ok && r.status === 401) return { ok: false, unauthorized: true, error: "登录已过期" };
-    if (!(r?.ok && r.status === 200)) return { ok: false, error: r?.error || `同步失败（${r?.status || "网络错误"}）` };
-    const progress = await window.kebanDB.getProgress(key);
-    if (progress?.paragraph_id) {
-      try {
-        await window.kebanCloud.cloudApi(
-          "POST",
-          `/keban/videos/${bvid}/${cid}/progress`,
-          { paragraph_id: progress.paragraph_id, at: progress.at },
-          true,
-        );
-      } catch {
-        /* 进度同步失败不阻塞内容同步 */
-      }
-    }
-    return { ok: true };
-  }
-
   async function expireAuth() {
     await chrome.storage.local.remove(["keban_token", "keban_user"]);
     await chrome.storage.local.set({ keban_auth_expired: true });
@@ -1594,68 +1832,56 @@
     try {
       const pageInfo = await currentPageInfo();
       await reportSeriesSync(pageInfo);
-      if (!dirty.length) return;
-      for (const key of dirty) {
-        const [bvid, cid] = key.split(":");
-        if (!bvid || !cid || bvid === "undefined" || cid === "undefined") {
+      for (const key of [...dirty]) {
+        const res = await syncVideo(key, pageInfo);
+        if (res.unauthorized) {
+          await expireAuth();
+          return;
+        }
+        if (res.ok && !res.failed) {
+          // 无待同步项 / 已上传 / 冲突已记录为 conflict 状态 → 移出队列
           await removeDirty(key);
           continue;
         }
-        const { page, meta } = syncMetaFor(pageInfo, bvid, cid);
-        const res = await syncOneVideo(key, page, meta);
-        if (res.empty) continue; // 本地没有当前账号的内容（可能是其他账号的待同步项），保留队列
-        if (!res.ok) {
-          if (res.unauthorized) {
-            await expireAuth();
-            return;
-          }
-          if (res.conflict) break; // 云端更新，保留待同步等用户决定
-          await removeDirty(key);
-          await addFailed(key, res.error || "同步失败");
-          break;
-        }
-        await removeDirty(key);
-        await removeFailed(key);
+        // 失败：留在队列，继续处理下一集（单集失败不阻塞其他资料）
       }
     } finally {
       autoSyncRunning = false;
     }
   }
 
-  // 显式同步指定集（重试失败项 / 传完再退）：逐集尝试，返回汇总
-  async function syncKeys(keys = []) {
+  // 显式同步指定集（手动同步 / 重试 / 传完再退）：与自动同步共用同一套判断
+  async function syncKeys(keys = [], { reportSeries = true } = {}) {
     const cfg = await chrome.storage.local.get("keban_token");
     if (!cfg.keban_token) return { ok: false, error: "请先登录" };
     const list = Array.isArray(keys) ? keys.filter(Boolean) : [];
     const pageInfo = await currentPageInfo();
-    await reportSeriesSync(pageInfo);
+    if (reportSeries) await reportSeriesSync(pageInfo);
     let succeeded = 0;
     let failed = 0;
     let conflict = 0;
     for (const key of list) {
       const [bvid, cid] = key.split(":");
       if (!bvid || !cid) continue;
-      const { page, meta } = syncMetaFor(pageInfo, bvid, cid);
-      const res = await syncOneVideo(key, page, meta);
-      if (res.ok) {
-        succeeded++;
-        await removeDirty(key);
-        await removeFailed(key);
-        continue;
-      }
+      const res = await syncVideo(key, pageInfo);
       if (res.unauthorized) {
         await expireAuth();
-        return { ok: false, unauthorized: true, error: "登录已过期", succeeded, failed };
+        return { ok: false, unauthorized: true, error: "登录已过期", succeeded, failed, conflict };
       }
-      if (res.conflict) {
-        conflict++;
-        failed++;
-        await removeFailed(key);
+      if (res.ok && !res.applied) await pushProgress(key, bvid, cid);
+      if (res.ok) {
+        if (res.failed) {
+          failed++;
+        } else {
+          await removeDirty(key);
+          if (res.conflicts) {
+            conflict++;
+            failed++;
+          } else succeeded++;
+        }
         continue;
       }
       failed++;
-      await removeDirty(key);
-      await addFailed(key, res.error || "同步失败");
     }
     return { ok: true, succeeded, failed, conflict };
   }
@@ -1694,6 +1920,14 @@
     chrome.storage.local.get("keban_token").then(({ keban_token }) => {
       if (!keban_token) return;
       addDirty(e.detail).then(() => scheduleAutoSync());
+    });
+  });
+
+  // 网络恢复：重试待同步队列（自动同步开启时）
+  window.addEventListener("online", () => {
+    chrome.storage.local.get([AUTO_SYNC_KEY, "keban_token"]).then((cfg) => {
+      if (!cfg.keban_token || cfg[AUTO_SYNC_KEY] === false) return;
+      scheduleAutoSync(500);
     });
   });
 

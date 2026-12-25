@@ -60,6 +60,7 @@
       .sync-bar {
         flex: none;
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
@@ -68,6 +69,15 @@
         color: #8a5a00;
         background: #fff8e6;
         border-bottom: 1px solid #f0e0b8;
+      }
+      .sync-bar-text {
+        flex: 1 1 100%;
+        line-height: 1.5;
+      }
+      .sync-bar-actions {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
       }
       .btn {
         font-size: 12px;
@@ -841,7 +851,7 @@
           <input type="checkbox" id="autoSyncToggle" checked />
           <span>自动同步云端</span>
         </label>
-        <div class="acc-sync-note" id="autoSyncNote" style="display: none">已关闭：本机内容不再上传，课程库看不到新内容。</div>
+        <div class="acc-sync-note" id="autoSyncNote" style="display: none">已关闭：本机内容不再上传，也不会从云端拉取更新；课程库看不到新内容。</div>
         <div class="acc-sync-status" id="accSyncStatus"></div>
         <div class="acc-sync-failed" id="accSyncFailed" style="display: none"></div>
         <button class="acc-submit" id="syncAll" type="button" style="margin-top: 12px">同步全部本地内容到云端</button>

@@ -2,7 +2,7 @@
 // 运行于 content script（页面 origin），sidepanel 通过消息访问
 (() => {
   const DB_NAME = "keban";
-  const DB_VERSION = 7; // v7: owner_user_id 账号归属（按账号分槽位，匿名槽位 owner=null）
+  const DB_VERSION = 8; // v8: sync_state 共同基准版本（ADR 0014）
   const STORES = {
     subtitles: "subtitles",
     video_documents: "video_documents",
@@ -53,6 +53,9 @@
           }
           if (!db.objectStoreNames.contains("previous")) {
             db.createObjectStore("previous", { keyPath: "videoKey" });
+          }
+          if (!db.objectStoreNames.contains("sync_state")) {
+            db.createObjectStore("sync_state", { keyPath: "key" });
           }
           if (e.oldVersion < 7) migrateOwnership(tx, migrationOwner);
         };
@@ -673,6 +676,44 @@
     await txDone(t);
   }
 
+  // ---------- 同步状态（按资料：videoKey:type） ----------
+  async function listSyncStates() {
+    const db = await open();
+    const owner = await currentOwner();
+    const rows = await reqResult(db.transaction("sync_state", "readonly").objectStore("sync_state").getAll());
+    const out = {};
+    for (const r of rows) {
+      if ((r.owner_user_id ?? null) !== owner) continue;
+      out[r.rawKey] = r;
+    }
+    return out;
+  }
+
+  async function getVideoSyncStates(videoKey) {
+    const prefix = videoKey + ":";
+    const all = await listSyncStates();
+    const out = {};
+    for (const [rawKey, rec] of Object.entries(all)) {
+      if (rawKey.startsWith(prefix)) out[rawKey.slice(prefix.length)] = rec;
+    }
+    return out;
+  }
+
+  async function setSyncState(rawKey, patch) {
+    const owner = await currentOwner();
+    const key = contentKey(rawKey, owner);
+    const db = await open();
+    const t = db.transaction("sync_state", "readwrite");
+    const st = t.objectStore("sync_state");
+    const req = st.get(key);
+    req.onsuccess = () => {
+      const cur = req.result;
+      const videoKey = rawKey.slice(0, rawKey.lastIndexOf(":"));
+      st.put({ ...(cur || {}), ...patch, key, rawKey, videoKey, owner_user_id: owner, updated_at: Date.now() });
+    };
+    await txDone(t);
+  }
+
   async function listProgress() {
     const db = await open();
     const owner = await currentOwner();
@@ -830,6 +871,22 @@
       entries: row.entries || [],
     }));
     await mergeKeyed("previous", "videoKey", "rawVideoKey");
+    {
+      const rows = await reqResult(db.transaction("sync_state", "readonly").objectStore("sync_state").getAll());
+      const anonRows = rows.filter((r) => (r.owner_user_id ?? null) === null);
+      if (anonRows.length) {
+        const existing = new Set(rows.filter((r) => (r.owner_user_id ?? null) === owner).map((r) => r.rawKey));
+        const t = db.transaction("sync_state", "readwrite");
+        const st = t.objectStore("sync_state");
+        for (const r of anonRows) {
+          st.delete(r.key);
+          if (!existing.has(r.rawKey)) {
+            st.put({ ...r, key: contentKey(r.rawKey, owner), owner_user_id: owner });
+          }
+        }
+        await txDone(t);
+      }
+    }
     const corrRows = await reqResult(db.transaction("corrections", "readonly").objectStore("corrections").getAll());
     const anonCorr = corrRows.filter((r) => (r.owner_user_id ?? null) === null);
     if (anonCorr.length) {
@@ -843,7 +900,7 @@
 
   async function clearAll() {
     const db = await open();
-    const names = [...Object.values(STORES), "corrections", "glossaries", "progress", "previous"];
+    const names = [...Object.values(STORES), "corrections", "glossaries", "progress", "previous", "sync_state"];
     const t = db.transaction(names, "readwrite");
     for (const name of names) t.objectStore(name).clear();
     await txDone(t);
@@ -897,6 +954,9 @@
     getProgress,
     saveProgress,
     listProgress,
+    listSyncStates,
+    getVideoSyncStates,
+    setSyncState,
     markDocumentStale: (videoKey) => markStaleStores(videoKey, [STORES.video_documents]),
   };
 
