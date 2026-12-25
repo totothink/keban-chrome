@@ -1,6 +1,6 @@
 {
   "name": "keban-extension",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "private": true,
   "description": "课伴 Chrome 扩展（B 站课程学习辅助：精读文稿 + 核心纲要）",
   "type": "module",
