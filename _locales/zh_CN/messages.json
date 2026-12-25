@@ -4,7 +4,7 @@
     "description": "扩展名称 / Extension name"
   },
   "extDescription": {
-    "message": "AI 听课助手：原始字幕、精读文稿、核心纲要三层次辅助 B 站视频课程学习",
+    "message": "陪你把老师的话读完：在 B 站课程页侧边栏读原始字幕、精读文稿与核心纲要，每一段都能点回原片。",
     "description": "扩展描述 / Extension description"
   }
 }
