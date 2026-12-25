@@ -19,7 +19,6 @@
   let docUnconfirmed = false;
   let docManuallyEdited = false;
   let outlineManuallyEdited = false;
-  let glossaryEntries = [];
   let outlineEditing = false;
   let outlineDraft = null;
   let editState = null;
@@ -596,12 +595,6 @@
       if (o?.hasPrevious) hasPrevious = true;
       outlineEditing = false;
       outlineDraft = null;
-      try {
-        const g = await send({ type: "GET_GLOSSARY" });
-        glossaryEntries = g?.ok && Array.isArray(g.entries) ? g.entries : [];
-      } catch {
-        glossaryEntries = [];
-      }
       pageReady = true;
       const types = [];
       if (subs.length) types.push("subtitle");
@@ -651,7 +644,6 @@
       unresolved = [];
       qualityStatus = "ready";
       suspects = [];
-      glossaryEntries = [];
     }
     if (authExpired) el("status").textContent = "登录已过期，请重新登录";
     render();
@@ -779,22 +771,6 @@
     </div>`;
   }
 
-  function glossaryHtml() {
-    if (!glossaryEntries.length) return "";
-    const items = glossaryEntries
-      .map((e) => {
-        const confirmed = e.status === "confirmed";
-        return `<div class="glossary-item">
-          <div class="glossary-term">${escHtml(e.term)} <span class="corr-tag ${confirmed ? "ok" : "pending"}">${confirmed ? "已确认" : "待确认"}</span>${e.source === "course_public" ? ' <span class="corr-source">公共</span>' : ""}</div>
-          ${e.aliases?.length ? `<div class="corr-reason">别名：${escHtml(e.aliases.join("、"))}</div>` : ""}
-          ${e.explanation ? `<div class="corr-text">${escHtml(e.explanation)}</div>` : ""}
-          <div class="corr-actions">${confirmed ? "" : `<button class="watch" data-confirm-glossary="${escHtml(e.id)}" type="button">确认</button>`}<button class="watch" data-edit-glossary="${escHtml(e.id)}" type="button">编辑</button><button class="watch" data-delete-glossary="${escHtml(e.id)}" type="button">删除</button></div>
-        </div>`;
-      })
-      .join("");
-    return `<div class="glossary-panel"><div class="glossary-head">本课术语表 · ${glossaryEntries.length} 条 <button class="watch" id="addGlossary" type="button">+ 添加</button> <button class="watch" id="refreshGlossary" type="button">刷新平台表</button></div>${items}</div>`;
-  }
-
   function docSegmentsHtml() {
     if (!docSegments)
       return `
@@ -810,7 +786,6 @@
       </div>
       ${docStale && !docStaleIgnored ? `<div class="stale-hint"><span>现在的文稿是在字幕改动之前生成的</span><button class="watch" id="staleRegen" data-gen="doc" type="button">重新生成</button><button class="watch" id="ignoreDocStale" type="button">忽略</button></div>` : ""}
       ${correctionsHtml()}
-      ${glossaryHtml()}
       ${docSegments
         .map((d, i) => {
           const open = docExpanded[i] === true;
@@ -1434,7 +1409,6 @@
     outlineNodes = null;
     corrections = [];
     unresolved = [];
-    glossaryEntries = [];
     docStale = false;
     docStaleIgnored = false;
     outlineStale = false;
@@ -1513,7 +1487,6 @@
     docSegments = r.segments;
     corrections = Array.isArray(r.corrections) ? r.corrections : [];
     unresolved = Array.isArray(r.unresolved) ? r.unresolved.filter(isOpenUnresolved) : [];
-    if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
     docStale = false;
     docStaleIgnored = false;
     docUnconfirmed = !!r.basedOnUnconfirmed;
@@ -1640,7 +1613,6 @@
     const r = await send({ type: "CONFIRM_CORRECTION", id });
     if (r?.ok) {
       corrections = corrections.map((c) => (c.id === Number(id) || String(c.id) === String(id) ? { ...c, status: "confirmed" } : c));
-      if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
       el("status").textContent = "已确认纠错";
       render();
     } else {
@@ -1652,7 +1624,6 @@
     if (r?.ok) {
       if (Array.isArray(r.subtitles)) subs = r.subtitles;
       if (Array.isArray(r.corrections)) corrections = r.corrections;
-      if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
       docStale = !!docSegments;
       docStaleIgnored = false;
       el("status").textContent = docStale ? "已撤销纠错，文稿待重新生成" : "已撤销纠错";
@@ -1726,21 +1697,6 @@
     else el("status").textContent = "未在字幕中找到对应行，可直接编辑文稿";
   }
 
-  async function refreshGlossary() {
-    el("status").textContent = "正在刷新平台术语表…";
-    const r = await send({ type: "REFRESH_GLOSSARY" });
-    if (r?.ok) {
-      glossaryEntries = Array.isArray(r.entries) ? r.entries : glossaryEntries;
-      el("status").textContent =
-        r.added || r.updated
-          ? `平台术语表已刷新（新增 ${r.added || 0} 条，更新 ${r.updated || 0} 条）`
-          : "平台术语表已是最新";
-      render();
-    } else {
-      el("status").textContent = (r && r.error) || "刷新失败";
-    }
-  }
-
   function openEditModal(state) {
     editState = state;
     el("editCandidates").innerHTML = "";
@@ -1783,24 +1739,6 @@
       el("editInput").rows = 10;
       el("editInput").value = d.content || d.body || "";
       el("editSave").style.display = "";
-    } else if (state.mode === "glossary") {
-      const entry = state.id ? glossaryEntries.find((e) => e.id === state.id) : null;
-      if (state.id && !entry) return;
-      el("editTitle").textContent = state.id ? "编辑术语" : "添加术语";
-      el("editMeta").textContent = "仅保存到你的个人课程术语表，不会修改公共术语表";
-      el("editField1").style.display = "";
-      el("editLabel1").textContent = "术语";
-      el("editInput").placeholder = "术语";
-      el("editInput").value = entry ? entry.term || "" : "";
-      el("editField2").style.display = "";
-      el("editLabel2").textContent = "解释（可选）";
-      el("editInput2").placeholder = "解释（可选）";
-      el("editInput2").value = entry ? entry.explanation || "" : "";
-      el("editField3").style.display = "";
-      el("editLabel3").textContent = "别名（可选，逗号分隔）";
-      el("editInput3").placeholder = "别名1，别名2";
-      el("editInput3").value = entry && Array.isArray(entry.aliases) ? entry.aliases.join("，") : "";
-      el("editSave").style.display = "";
     } else if (state.mode === "candidates") {
       el("editTitle").textContent = "选择要修改的字幕行";
       el("editMeta").textContent = `选中文字：${state.query}`;
@@ -1820,7 +1758,7 @@
     if (state.mode === "doc") {
       el("editInput2").focus();
       el("editInput2").select();
-    } else if (state.mode === "sub" || state.mode === "glossary") {
+    } else if (state.mode === "sub") {
       el("editInput").focus();
       el("editInput").select();
     }
@@ -1833,29 +1771,6 @@
 
   async function saveEditModal() {
     if (!editState) return;
-    if (editState.mode === "glossary") {
-      const term = el("editInput").value.trim();
-      if (!term) {
-        el("status").textContent = "术语不能为空";
-        return;
-      }
-      const r = await send({
-        type: "SAVE_GLOSSARY_TERM",
-        id: editState.id || null,
-        term,
-        explanation: el("editInput2").value.trim(),
-        aliases: el("editInput3").value.trim(),
-      });
-      if (r?.ok) {
-        glossaryEntries = Array.isArray(r.entries) ? r.entries : glossaryEntries;
-        closeEditModal();
-        el("status").textContent = "术语已保存";
-        render();
-      } else {
-        el("status").textContent = (r && r.error) || "保存失败";
-      }
-      return;
-    }
     if (editState.mode === "doc") {
       const title = el("editInput2").value.trim();
       const content = el("editInput").value.trim();
@@ -1889,7 +1804,6 @@
       if (r?.ok) {
         if (Array.isArray(r.subtitles)) subs = r.subtitles;
         if (Array.isArray(r.corrections)) corrections = r.corrections;
-        if (Array.isArray(r.glossary)) glossaryEntries = r.glossary;
         docStale = !!docSegments;
         docStaleIgnored = false;
         closeEditModal();
@@ -1924,28 +1838,6 @@
       qualityStatus = r.qualityStatus || qualityStatus;
       suspects = Array.isArray(r.suspects) ? r.suspects : suspects;
       el("status").textContent = status === "missing" ? "已标记漏句，请重新转写后上传字幕" : "已确认该区间没问题";
-      render();
-    } else {
-      el("status").textContent = (r && r.error) || "操作失败";
-    }
-  }
-
-  async function confirmGlossaryTerm(id) {
-    const r = await send({ type: "CONFIRM_GLOSSARY_TERM", id });
-    if (r?.ok) {
-      glossaryEntries = Array.isArray(r.entries) ? r.entries : glossaryEntries;
-      el("status").textContent = "术语已确认";
-      render();
-    } else {
-      el("status").textContent = (r && r.error) || "操作失败";
-    }
-  }
-
-  async function deleteGlossaryTerm(id) {
-    const r = await send({ type: "DELETE_GLOSSARY_TERM", id });
-    if (r?.ok) {
-      glossaryEntries = Array.isArray(r.entries) ? r.entries : glossaryEntries;
-      el("status").textContent = "术语已删除";
       render();
     } else {
       el("status").textContent = (r && r.error) || "操作失败";
@@ -2191,29 +2083,6 @@
     const suspectMissing = e.target.closest("[data-suspect-missing]");
     if (suspectMissing) {
       updateSubtitleSuspect(suspectMissing.dataset.suspectMissing, "missing");
-      return;
-    }
-    const confirmGlossary = e.target.closest("[data-confirm-glossary]");
-    if (confirmGlossary) {
-      confirmGlossaryTerm(confirmGlossary.dataset.confirmGlossary);
-      return;
-    }
-    const deleteGlossary = e.target.closest("[data-delete-glossary]");
-    if (deleteGlossary) {
-      deleteGlossaryTerm(deleteGlossary.dataset.deleteGlossary);
-      return;
-    }
-    const editGlossary = e.target.closest("[data-edit-glossary]");
-    if (editGlossary) {
-      openEditModal({ mode: "glossary", id: editGlossary.dataset.editGlossary });
-      return;
-    }
-    if (e.target.closest("#addGlossary")) {
-      openEditModal({ mode: "glossary", id: null });
-      return;
-    }
-    if (e.target.closest("#refreshGlossary")) {
-      refreshGlossary();
       return;
     }
     if (e.target.closest("#editOutline")) {
