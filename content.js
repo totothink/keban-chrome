@@ -13,9 +13,15 @@
   }
 
   // ---------- 页面识别 ----------
-  function pageBvid() {
-    const m = location.pathname.match(/^\/video\/(BV[a-zA-Z0-9]{10})/);
-    return m ? m[1] : null;
+  // 目前只有 B 站；未来新平台在这里按 URL 返回 platform，取数走对应适配器
+  function pageRoute() {
+    const video = location.pathname.match(/^\/video\/(BV[a-zA-Z0-9]{10})/);
+    if (video) return { platform: "bilibili", kind: "video", bvid: video[1] };
+    const cheese = location.pathname.match(/^\/cheese\/play\/ss(\d+)/);
+    if (cheese) return { platform: "bilibili", kind: "cheese", seasonId: cheese[1] };
+    const cheeseEp = location.pathname.match(/^\/cheese\/play\/ep(\d+)/);
+    if (cheeseEp) return { platform: "bilibili", kind: "cheese", seasonId: null, epId: cheeseEp[1] };
+    return null;
   }
   function pageIndex() {
     return Number(new URLSearchParams(location.search).get("p")) || 1;
@@ -75,9 +81,40 @@
     return map;
   }
 
-  async function getPageInfo() {
-    const bvid = pageBvid();
-    if (!bvid) return { ok: false, error: "非视频页" };
+  let cheeseCache = null; // { seasonId, epId, data }
+  let cheeseFetchPromise = null;
+  let cheeseFetchKey = null;
+
+  async function getCheeseSeason(seasonId, epId = null) {
+    const hit = () =>
+      !!cheeseCache &&
+      ((seasonId && cheeseCache.seasonId === String(seasonId)) || (epId && cheeseCache.epId === String(epId)));
+    if (hit()) return cheeseCache.data;
+    const fetchKey = seasonId ? `s${seasonId}` : `e${epId}`;
+    if (!cheeseFetchPromise || cheeseFetchKey !== fetchKey) {
+      cheeseFetchKey = fetchKey;
+      const params = seasonId ? { season_id: seasonId } : { ep_id: epId };
+      cheeseFetchPromise = biliFetch("https://api.bilibili.com/pugv/view/web/season", params)
+        .then((r) => {
+          if (r?.data) {
+            cheeseCache = {
+              seasonId: String(r.data.season_id ?? seasonId ?? ""),
+              epId: epId ? String(epId) : null,
+              data: r.data,
+            };
+          }
+          return r?.data || null;
+        })
+        .catch(() => null)
+        .finally(() => {
+          if (cheeseFetchKey === fetchKey) cheeseFetchPromise = null;
+        });
+    }
+    await cheeseFetchPromise;
+    return hit() ? cheeseCache.data : null;
+  }
+
+  async function getVideoPageInfo(bvid) {
     const p = pageIndex();
     const data = await getViewData(bvid);
     if (!data) return { ok: false, error: "获取视频信息失败" };
@@ -108,13 +145,16 @@
     // 封面：合集封面优先，其次视频封面（B 站返回 http，统一转 https）
     const rawCover = season?.cover || data.pic || null;
     const cover = rawCover ? String(rawCover).replace(/^http:\/\//, "https://") : null;
+    const pageNo = page ? pages.indexOf(page) + 1 : p;
     return {
       ok: true,
+      platform: "bilibili",
+      sourceUrl: `https://www.bilibili.com/video/${bvid}${pageNo > 1 ? `?p=${pageNo}` : ""}`,
       bvid,
       cid,
       title,
       part: part || title,
-      page: page ? pages.indexOf(page) + 1 : p,
+      page: pageNo,
       pages: pages.map((x, i) => ({ cid: x.cid, part: x.part, page: i + 1 })),
       seriesId,
       courseTitle,
@@ -123,6 +163,48 @@
       sortOrder,
       cover,
     };
+  }
+
+  async function getCheesePageInfo(route) {
+    const data = await getCheeseSeason(route.seasonId, route.epId);
+    if (!data) return { ok: false, error: "获取课堂信息失败" };
+    const seasonId = String(data.season_id ?? route.seasonId ?? "");
+    const query = new URLSearchParams(location.search);
+    const epParam = route.epId || query.get("ep") || query.get("ep_id");
+    const meta = window.kebanBili.buildCheeseMeta(data, seasonId, epParam);
+    if (!meta.episodes.length) return { ok: false, error: "课堂暂无视频" };
+    const idx = meta.currentIndex >= 0 ? meta.currentIndex : 0;
+    const current = meta.episodes[idx];
+    const epId = String(current.id);
+    const cid = String(current.cid);
+    const title = meta.courseTitle || document.title.split("_")[0] || `ss${seasonId}`;
+    const rawCover = data.cover || current.cover || null;
+    const cover = rawCover ? String(rawCover).replace(/^http:\/\//, "https://") : null;
+    return {
+      ok: true,
+      platform: "bilibili",
+      sourceUrl: `https://www.bilibili.com/cheese/play/ss${seasonId}?ep=${epId}`,
+      bvid: `ep${epId}`,
+      cid,
+      title,
+      part: current.title || title,
+      page: idx + 1,
+      pages: meta.episodes.map((e, i) => ({ cid: String(e.cid), part: e.title || "", page: i + 1 })),
+      seriesId: meta.seriesId,
+      courseTitle: meta.courseTitle || title,
+      author: data.up_info?.uname || null,
+      episodes: meta.catalogEpisodes,
+      sortOrder: idx,
+      cover,
+      cheese: { seasonId: String(seasonId), epId, aid: String(current.aid) },
+    };
+  }
+
+  async function getPageInfo() {
+    const route = pageRoute();
+    if (!route) return { ok: false, error: "非视频页" };
+    if (route.kind === "cheese") return getCheesePageInfo(route);
+    return getVideoPageInfo(route.bvid);
   }
 
   // ---------- B 站接口（同源自动带 cookie） ----------
@@ -238,16 +320,9 @@
   }
 
   // ---------- 字幕获取 ----------
-  async function getSubtitles(bvid, cid) {
-    const params = await wbiSigned({ bvid, cid });
-    const resp = await biliFetch("https://api.bilibili.com/x/player/wbi/v2", params);
-    if (resp && resp.code !== 0) return { ok: false, error: `接口错误 ${resp.code} ${resp.message || ""}` };
-    const subs = resp?.data?.subtitle?.subtitles || [];
-    if (!subs.length) return { ok: true, subtitles: [], needLogin: resp?.data?.subtitle?.need_login_subtitle === 1 };
-    const zh = subs.find((s) => (s.lan_doc || "").includes("中文")) || subs[0];
-    const url = zh.subtitle_url.startsWith("//") ? "https:" + zh.subtitle_url : zh.subtitle_url;
+  async function fetchSubtitleItems(url) {
     const json = await (await fetch(url)).json();
-    const items = (Array.isArray(json) ? json : json.body || [])
+    return (Array.isArray(json) ? json : json.body || [])
       .filter((x) => x.content)
       .map((x) => {
         const t = Number(x.from);
@@ -256,7 +331,78 @@
         if (Number.isFinite(t) && Number.isFinite(end) && end > t) item.end = end;
         return item;
       });
-    return { ok: true, subtitles: items, source: "platform_ai" };
+  }
+
+  function pickChineseSubtitle(subs) {
+    return subs.find((s) => (s.lan_doc || "").includes("中文") || /^(ai-)?zh/i.test(s.lan || "")) || subs[0];
+  }
+
+  async function fetchSubtitleList(resp) {
+    if (resp && resp.code !== 0) return { ok: false, error: `接口错误 ${resp.code} ${resp.message || ""}` };
+    const subs = resp?.data?.subtitle?.subtitles || [];
+    if (!subs.length) {
+      const needLogin = resp?.data?.need_login_subtitle ?? resp?.data?.subtitle?.need_login_subtitle;
+      return { ok: true, subtitles: [], needLogin: needLogin === 1 || needLogin === true };
+    }
+    const zh = pickChineseSubtitle(subs);
+    const url = zh.subtitle_url.startsWith("//") ? "https:" + zh.subtitle_url : zh.subtitle_url;
+    return { ok: true, subtitles: await fetchSubtitleItems(url), source: "platform_ai" };
+  }
+
+  // 新版字幕接口（protobuf 响应）：课堂字幕走这里，偶发空响应重试
+  async function fetchSubtitleView(cid, aid, videoType) {
+    const params = new URLSearchParams({
+      oid: String(cid),
+      pid: String(aid),
+      type: "1",
+      context_ext: JSON.stringify({ video_type: videoType }),
+    });
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try {
+        const resp = await fetch(`https://api.bilibili.com/x/v2/subtitle/web/view?${params}`, { credentials: "include" });
+        if (resp.ok) {
+          const subs = window.kebanBili.parseSubtitleView(await resp.arrayBuffer());
+          const zh = pickChineseSubtitle(subs);
+          if (zh?.subtitle_url) {
+            const items = await fetchSubtitleItems(zh.subtitle_url);
+            if (items.length) return { ok: true, subtitles: items, source: "platform_ai" };
+          }
+        }
+      } catch {
+        /* 单次失败继续重试 */
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return { ok: true, subtitles: [] };
+  }
+
+  async function getBilibiliSubtitles(info) {
+    if (info.cheese) {
+      const view = await fetchSubtitleView(info.cid, info.cheese.aid, 3);
+      if (view.subtitles.length) return view;
+    }
+    const params = info.cheese
+      ? await wbiSigned({ aid: info.cheese.aid, cid: info.cid })
+      : await wbiSigned({ bvid: info.bvid, cid: info.cid });
+    const resp = await biliFetch("https://api.bilibili.com/x/player/wbi/v2", params);
+    return fetchSubtitleList(resp);
+  }
+
+  async function getSubtitles(info) {
+    const adapter = adapterFor(info);
+    if (!adapter) return { ok: false, error: "不支持的平台" };
+    return adapter.getSubtitles(info);
+  }
+
+  // 平台适配器：目前仅 B 站；未来新平台在此并列添加
+  const pageAdapters = {
+    bilibili: {
+      getSubtitles: (info) => getBilibiliSubtitles(info),
+      getAudioSource: (info) => getBilibiliAudioSource(info),
+    },
+  };
+  function adapterFor(info) {
+    return pageAdapters[info?.platform] || null;
   }
 
   // ---------- 播放状态 ----------
@@ -273,25 +419,44 @@
   }
 
   // ---------- 音频下载（无字幕时转写用途） ----------
-  async function downloadVideoFlow() {
-    const info = await getPageInfo();
-    if (!info.ok) throw new Error(info.error);
+  function pickAudioSource(data) {
+    const audio = (data.dash?.audio || [])[0];
+    const audioUrl = audio?.baseUrl || audio?.base_url;
+    if (audioUrl) return { url: audioUrl, ext: "_audio.m4a" };
+    if (data.durl?.length) return { url: data.durl[0].url, ext: ".mp4" };
+    return null;
+  }
+
+  async function getBilibiliAudioSource(info) {
+    if (info.cheese) {
+      const resp = await biliFetch("https://api.bilibili.com/pugv/player/web/playurl", {
+        avid: info.cheese.aid,
+        cid: info.cid,
+        ep_id: info.cheese.epId,
+        fnval: 16,
+        qn: 64,
+      });
+      if (resp?.code !== 0) throw new Error(`接口错误 ${resp.code} ${resp.message || ""}`);
+      const source = pickAudioSource(resp.data || {});
+      if (!source) throw new Error("未获取到音频流");
+      return source;
+    }
     const params = await wbiSigned({ bvid: info.bvid, cid: info.cid, fnval: 16, qn: 64 });
     const resp = await biliFetch("https://api.bilibili.com/x/player/wbi/playurl", params);
     if (resp?.code !== 0) throw new Error(`接口错误 ${resp.code} ${resp.message || ""}`);
-    const data = resp.data || {};
-    const audio = (data.dash?.audio || [])[0];
-    let url = null;
+    const source = pickAudioSource(resp.data || {});
+    if (!source) throw new Error("未获取到音频流");
+    return source;
+  }
+
+  async function downloadVideoFlow() {
+    const info = await getPageInfo();
+    if (!info.ok) throw new Error(info.error);
+    const adapter = adapterFor(info);
+    if (!adapter) throw new Error("不支持的平台");
+    const { url, ext } = await adapter.getAudioSource(info);
     const base = (info.part || info.title || `${info.bvid}_${info.cid}`).replace(/[\\/:*?"<>|]/g, "_").trim();
-    let name = base;
-    if (audio?.baseUrl) {
-      url = audio.baseUrl;
-      name += "_audio.m4a";
-    } else if (data.durl?.length) {
-      url = data.durl[0].url;
-      name += ".mp4";
-    }
-    if (!url) throw new Error("未获取到音频流");
+    const name = base + ext;
     const r = await fetch(url); // 页面上下文自动带 B 站 Referer
     if (!r.ok) throw new Error("HTTP " + r.status);
     const blob = await r.blob();
@@ -320,7 +485,7 @@
     if (subsCache?.length) {
       return { record: null, items: subsCache, source: "platform_ai", fromPublic: false, title: info.part };
     }
-    const r = await getSubtitles(info.bvid, info.cid);
+    const r = await getSubtitles(info);
     if (!r.ok) throw new Error(r.error || "字幕获取失败");
     if (!r.subtitles.length) throw new Error(r.needLogin ? "字幕需登录" : "无字幕");
     subsCache = r.subtitles;
@@ -1046,7 +1211,7 @@
               }
             }
             // 兜底：B 站平台字幕
-            const r = await getSubtitles(info.bvid, info.cid);
+            const r = await getSubtitles(info);
             if (r.ok && r.subtitles.length) {
               subsCache = r.subtitles;
               const suspects = window.kebanPipeline.detectMissingIntervals(r.subtitles);
