@@ -538,6 +538,7 @@
     persistProgress(snapshotProgress());
     const info = await send({ type: "GET_PAGE_INFO" });
     docActiveIdx = -1; // 换视频后重置段落高亮
+    docExpanded = {}; // 换视频后重置段落展开状态
     fromPublic = { subtitle: false, document: false, outline: false };
     subsFromCloud = false;
     pageReady = false;
