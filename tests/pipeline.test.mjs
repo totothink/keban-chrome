@@ -30,9 +30,10 @@ function firstItemText(user) {
   return m ? m[1] : "";
 }
 function parseArticle(user) {
-  const start = user.indexOf("精读文稿：\n");
-  if (start === -1) return [];
-  return JSON.parse(user.slice(start + "精读文稿：\n".length, user.lastIndexOf("]") + 1));
+  const m = user.match(/精读文稿（本集，共 \d+ 段）：\n/);
+  if (!m) return [];
+  const start = m.index + m[0].length;
+  return JSON.parse(user.slice(start, user.lastIndexOf("]") + 1));
 }
 const docFixture = (user, retry) => {
   const ids = idsFrom(user);
@@ -78,45 +79,43 @@ const docFixture = (user, retry) => {
 };
 const outlineFixture = (user, retry) => {
   const article = parseArticle(user);
-  const ok = {
-    node_id: "n001",
-    title: "测试节点",
-    content: "节点内容",
-    node_type: "argument",
+  const first = article[0].paragraph_id;
+  const last = article[article.length - 1].paragraph_id;
+  const good = {
+    title: "测试节点一",
+    question: "这一步回答什么？",
+    content: "节点内容一",
     source_type: "explicit",
-    relation_to_previous: "sequence",
-    paragraph_ids: [article[0].paragraph_id],
+    paragraph_ids: [first],
+    children: [],
   };
-  const bad = { ...ok, node_id: "n002", paragraph_ids: ["p9999"] };
+  const second = {
+    title: "测试节点二",
+    content: "节点内容二",
+    source_type: "inferred",
+    paragraph_ids: [last],
+    children: [],
+  };
+  const bad = {
+    ...good,
+    children: [
+      { title: "无效引用子节点", content: "应被丢弃", source_type: "inferred", paragraph_ids: ["p9999"], children: [] },
+    ],
+  };
   return JSON.stringify({
-    one_sentence_summary: "测试一句话概括",
-    course_position: { description: "unknown", source_type: "inferred", confidence: "low" },
-    core_questions: [
-      {
-        question_id: "q001",
-        question: "测试核心问题",
-        importance: "primary",
-        source_type: "explicit",
-        paragraph_ids: [article[0].paragraph_id],
-      },
-    ],
-    argument_structure: { structure_origin: "explicit", description: "测试结构", nodes: [retry ? ok : bad, ok] },
-    key_concepts: [
-      {
-        concept_id: "k001",
-        name: "测试概念",
-        explanation: "解释",
-        distinction: "区别",
-        paragraph_ids: [article[1].paragraph_id],
-      },
-    ],
-    key_judgments: [
-      { judgment_id: "j001", content: "测试判断", source_type: "explicit", paragraph_ids: [article[1].paragraph_id] },
-    ],
-    misunderstanding_points: [
-      { description: "测试误解", clarification: "辨析", paragraph_ids: [article[0].paragraph_id] },
-    ],
-    quality_report: { invented_structure: false, unresolved_items: [] },
+    theme: "测试主题",
+    core_question: { question: "测试核心问题", source_type: "explicit", paragraph_ids: [first] },
+    course_position: {
+      position: "课程第 1 集",
+      role: "测试作用",
+      relation_to_previous: [],
+      relation_to_following: [],
+      source_type: "catalog_inferred",
+      paragraph_ids: [],
+    },
+    sections: retry ? [good, second] : [bad],
+    omitted_paragraphs: [],
+    unresolved: [],
   });
 };
 win.kebanLLM.chat = REAL
@@ -140,7 +139,7 @@ win.kebanLLM.chat = REAL
   : async (system, user) => {
       const retry = user.includes("重新输出完整 JSON") || user.includes("无效 paragraph_id");
       if (system.includes("任务：生成精读文稿")) return docFixture(user, retry);
-      if (system.includes("任务：生成核心纲要")) return outlineFixture(user, retry);
+      if (system.includes("任务：生成分集纲要")) return outlineFixture(user, retry);
       throw new Error("stub: 未知任务");
     };
 
@@ -277,75 +276,186 @@ test("长视频分块（多批次调用 + 拼接）", async () => {
   );
 });
 
-test("核心纲要（基于精读文稿，新结构）", async () => {
+test("分集纲要（基于精读文稿 + 课程目录，树结构）", async () => {
   const doc = await P.generateDocument("测试视频", items, COURSE);
   const outline = await P.generateOutline("测试视频", doc.segments, COURSE);
-  assert.ok(outline.one_sentence_summary, "one_sentence_summary 非空");
+  assert.ok(outline.theme, "theme 非空");
+  assert.ok(outline.core_question?.question && outline.core_question.source_type, "core_question 存在");
+  assert.ok(Array.isArray(outline.sections) && outline.sections.length, "sections 非空");
   assert.ok(
-    outline.core_questions.every((q) => /^q\d{3}$/.test(q.question_id)),
-    "core_questions id 重编号",
+    outline.sections.every((n) => /^n\d{3}$/.test(n.node_id)),
+    "node_id 前序重编号 n001..",
   );
-  stubOnly(
-    outline.core_questions.length === 1 && outline.core_questions[0].question_id === "q001",
-    "core_questions 重编号 q001",
-  );
-  assert.ok(
-    outline.argument_structure.nodes.every((n) => /^n\d{3}$/.test(n.node_id)),
-    "node_id 重编号 n001..",
-  );
-  stubOnly(outline.argument_structure.nodes.length === 2, "无效引用节点已丢弃（2 保留）");
+  stubOnly(outline.sections.length === 2, "无效引用子节点被丢弃并重试（2 个顶层节点保留）");
   const docIds = new Set(doc.segments.map((s) => s.paragraph_id));
+  const nodes = [];
+  const walk = (ns) =>
+    ns.forEach((n) => {
+      nodes.push(n);
+      walk(n.children || []);
+    });
+  walk(outline.sections);
   assert.ok(
-    outline.argument_structure.nodes.every((n) => n.paragraph_ids.every((id) => docIds.has(id))),
+    nodes.every((n) => n.paragraph_ids.length && n.paragraph_ids.every((id) => docIds.has(id))),
     "paragraph_ids 全部存在",
   );
-  assert.ok(
-    outline.key_concepts.every((k) => /^k\d{3}$/.test(k.concept_id)),
-    "key_concepts id 重编号",
-  );
-  assert.ok(
-    outline.key_judgments.every((j) => /^j\d{3}$/.test(j.judgment_id)),
-    "key_judgments id 重编号",
-  );
-  assert.ok(Array.isArray(outline.misunderstanding_points), "misunderstanding_points 数组");
+  assert.ok(nodes.every((n) => Array.isArray(n.children)), "children 为数组");
+  assert.ok(outline.course_position && outline.course_position.source_type === "catalog_inferred");
+  assert.ok(Array.isArray(outline.omitted_paragraphs) && Array.isArray(outline.unresolved));
 });
 
-test("长文稿分块（核心纲要合并）", async () => {
-  const outline = await P.generateOutline("测试", bigArticle, "测试课程");
-  assert.ok(Array.isArray(outline.argument_structure.nodes), "分块纲要结构完整");
-  stubOnly(outline.argument_structure.nodes.length >= 2, "分块纲要节点合并 ≥ 2"); // 真实模式占位输入模型可能合法拒绝
-  stubOnly(outline.core_questions.length >= 1, "分块核心问题保留");
-});
-
-test("核心纲要注入命中的课程术语", async () => {
+test("分集纲要注入课程目录并标记当前集", async () => {
   const doc = await P.generateDocument("测试视频", items, COURSE);
   const orig = win.kebanLLM.chat;
   let captured = "";
+  const article = doc.segments.map((s) => ({ paragraph_id: s.paragraph_id }));
+  win.kebanLLM.chat = async (system, user) => {
+    captured = user;
+    return JSON.stringify({
+      theme: "主题",
+      core_question: { question: "问题", source_type: "explicit", paragraph_ids: [article[0].paragraph_id] },
+      course_position: {
+        position: "第 2 集",
+        role: "作用",
+        relation_to_previous: [],
+        relation_to_following: [],
+        source_type: "catalog_inferred",
+        paragraph_ids: [],
+      },
+      sections: article.map((p, i) => ({
+        title: "节点" + (i + 1),
+        content: "内容" + (i + 1),
+        source_type: "inferred",
+        paragraph_ids: [p.paragraph_id],
+        children: [],
+      })),
+      omitted_paragraphs: [],
+      unresolved: [],
+    });
+  };
+  try {
+    const catalog = [
+      { bvid: "BV1", cid: "1", title: "第1集 导言" },
+      { bvid: "BV1", cid: "2", title: "第2集 主题" },
+      { bvid: "BV1", cid: "3", title: "第3集 收尾" },
+    ];
+    await P.generateOutline("第2集 主题", doc.segments, COURSE, { catalog, currentBvid: "BV1", currentCid: "2" });
+    assert.ok(captured.includes("当前集：第 2 集 / 共 3 集 · 第2集 主题"));
+    assert.ok(captured.includes("1. 第1集 导言"));
+    assert.ok(captured.includes("2. ▶ 第2集 主题"));
+    assert.ok(captured.includes("3. 第3集 收尾"));
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
+test("长文稿纲要整篇一次生成（不受 9000 字符分块限制）", async () => {
+  const orig = win.kebanLLM.chat;
+  let calls = 0;
+  win.kebanLLM.chat = async (system, user) => {
+    calls++;
+    const m = user.match(/精读文稿（本集，共 \d+ 段）：\n([\s\S]*)$/);
+    const article = JSON.parse(m[1]);
+    return JSON.stringify({
+      theme: "大文稿主题",
+      core_question: { question: "核心问题", source_type: "explicit", paragraph_ids: [article[0].paragraph_id] },
+      course_position: {
+        position: "第 1 集",
+        role: "作用",
+        relation_to_previous: [],
+        relation_to_following: [],
+        source_type: "catalog_inferred",
+        paragraph_ids: [],
+      },
+      sections: article.map((p) => ({
+        title: "节点",
+        content: "节点内容",
+        source_type: "inferred",
+        paragraph_ids: [p.paragraph_id],
+        children: [],
+      })),
+      omitted_paragraphs: [],
+      unresolved: [],
+    });
+  };
+  try {
+    const outline = await P.generateOutline("测试", bigArticle, "测试课程");
+    assert.equal(calls, 1, "bigArticle（~27k 字 < 60000）整篇一次调用");
+    assert.equal(outline.sections.length, bigArticle.length);
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
+test("超长文稿纲要分块生成并合并（> 60000 字符）", async () => {
+  const orig = win.kebanLLM.chat;
+  let calls = 0;
+  const huge = Array.from({ length: 90 }, (_, i) => ({
+    paragraph_id: "p" + String(i + 1).padStart(3, "0"),
+    title: `段${i + 1}`,
+    content: "段落正文内容，".repeat(120),
+  }));
+  win.kebanLLM.chat = async (system, user) => {
+    calls++;
+    const m = user.match(/精读文稿（本集，共 \d+ 段）：\n([\s\S]*)$/);
+    const article = JSON.parse(m[1]);
+    return JSON.stringify({
+      theme: "分块主题",
+      core_question: { question: "核心问题", source_type: "explicit", paragraph_ids: [article[0].paragraph_id] },
+      course_position: {
+        position: "",
+        role: "",
+        relation_to_previous: [],
+        relation_to_following: [],
+        source_type: "catalog_inferred",
+        paragraph_ids: [],
+      },
+      sections: article.map((p) => ({
+        title: "节点",
+        content: "节点内容",
+        source_type: "inferred",
+        paragraph_ids: [p.paragraph_id],
+        children: [],
+      })),
+      omitted_paragraphs: [],
+      unresolved: [],
+    });
+  };
+  try {
+    const outline = await P.generateOutline("测试", huge, "测试课程");
+    assert.ok(calls >= 2, "超长文稿分块多次调用");
+    assert.ok(outline.sections.length >= huge.length, "分块纲要合并后节点保留");
+    assert.ok(outline.sections.every((n) => /^n\d{3}$/.test(n.node_id)), "合并后统一重编号");
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
+test("分集纲要注入命中的课程术语", async () => {
+  const doc = await P.generateDocument("测试视频", items, COURSE);
+  const orig = win.kebanLLM.chat;
+  let captured = "";
+  const ids = doc.segments.map((s) => s.paragraph_id);
   const outlineJson = {
-    one_sentence_summary: "测试概括",
-    course_position: { description: "unknown", source_type: "inferred", confidence: "low" },
-    core_questions: [
-      { question_id: "q001", question: "问题", importance: "primary", source_type: "explicit", paragraph_ids: ["p001"] },
-    ],
-    argument_structure: {
-      structure_origin: "inferred",
-      description: "结构",
-      nodes: [
-        {
-          node_id: "n001",
-          title: "节点",
-          content: "内容",
-          node_type: "argument",
-          source_type: "explicit",
-          relation_to_previous: "sequence",
-          paragraph_ids: ["p001"],
-        },
-      ],
+    theme: "测试主题",
+    core_question: { question: "问题", source_type: "explicit", paragraph_ids: [ids[0]] },
+    course_position: {
+      position: "第 1 集",
+      role: "作用",
+      relation_to_previous: [],
+      relation_to_following: [],
+      source_type: "catalog_inferred",
+      paragraph_ids: [],
     },
-    key_concepts: [],
-    key_judgments: [],
-    misunderstanding_points: [],
-    quality_report: { invented_structure: false, unresolved_items: [] },
+    sections: ids.map((id, i) => ({
+      title: "节点" + (i + 1),
+      content: "内容" + (i + 1),
+      source_type: "explicit",
+      paragraph_ids: [id],
+      children: [],
+    })),
+    omitted_paragraphs: [],
+    unresolved: [],
   };
   win.kebanLLM.chat = async (system, user) => {
     captured = user;

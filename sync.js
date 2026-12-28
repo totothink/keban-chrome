@@ -38,7 +38,7 @@
         ? content.nodes
         : null;
     }
-    if ("argument_structure" in content || "one_sentence_summary" in content) return content;
+    if ("sections" in content || "argument_structure" in content || "one_sentence_summary" in content) return content;
     return null;
   }
 

@@ -3,7 +3,8 @@
 (() => {
   const FILLERS = ["那么", "当然", "就是说", "嗯", "啊", "呃", "对吧", "所以说", "然后"];
   const FILLER_RE = new RegExp("^(?:" + FILLERS.join("|") + ")+");
-  const MAX_CALL_CHARS = 9000; // 单次 LLM 调用输入上限（字符），超过则分块多次调用
+  const MAX_CALL_CHARS = 9000; // 阶段1（精读文稿）单次 LLM 调用输入上限（字符），超过则分块多次调用
+  const OUTLINE_MAX_CHARS = 60000; // 阶段2（分集纲要）整篇一次生成的输入上限（ADR 0013 §3.4），超过才分块
   const OVERLAP_CHARS = 300; // 阶段1分块调用间重叠（字符），保持块间论证连续
   const OVERLAP_PARAGRAPHS = 2; // 阶段2分块重叠段落数
   const TAIL_COVER_THRESHOLD = 30; // 尾部连续未覆盖 ≥30 条字幕才触发补全（放过片尾/闲谈小尾巴）
@@ -117,7 +118,7 @@
     return batches;
   }
 
-  // ---------- 提示词模板（prompts.js：SYSTEM_BASE / DOC_SYSTEM / OUTLINE_SYSTEM） ----------
+  // ---------- 提示词模板（prompts.js：CORE / DOC_SYSTEM / OUTLINE_SYSTEM） ----------
 
   // JSON 解析失败（输出截断/格式损坏）时重试一次，提示压缩输出
   async function chatJson(system, user, extraHint) {
@@ -321,7 +322,7 @@
     };
   }
 
-  // ---------- 阶段 2：核心纲要生成（基于精读文稿，不重塞 SRT） ----------
+  // ---------- 阶段 2：分集纲要生成（基于精读文稿 + 课程目录，输出可走通的授课思路路线） ----------
 
   // 新/旧文稿统一为 {paragraph_id, title, content}；旧文稿（无 paragraph_id）程序补编号
   function normalizeDocumentForOutline(document) {
@@ -333,127 +334,252 @@
     }));
   }
 
-  async function callOutlineLLM(videoTitle, courseTitle, article, hint, glossary = []) {
-    const json = await chatJson(
-      P.OUTLINE_SYSTEM,
-      `视频标题：${videoTitle}\n\n课程名称：${courseTitle || "（未知）"}\n\n精读文稿：\n${JSON.stringify(article)}${glossaryHint(glossary)}${hint ? "\n\n" + hint : ""}`,
-    );
-    if (!json.argument_structure || !Array.isArray(json.argument_structure.nodes)) throw new Error("LLM 输出格式异常");
+  // 课程目录只给标题与顺序，▶ 标当前集；只用于定位，不把其他集内容带进大纲
+  function formatOutlineCatalog(catalog, currentBvid, currentCid, videoTitle) {
+    const list = Array.isArray(catalog) ? catalog : [];
+    if (!list.length) return "";
+    let idx = -1;
+    if (currentBvid != null || currentCid != null) {
+      idx = list.findIndex(
+        (e) =>
+          e &&
+          ((currentBvid != null &&
+            e.bvid === currentBvid &&
+            (currentCid == null || String(e.cid) === String(currentCid))) ||
+            (currentBvid == null && currentCid != null && String(e.cid) === String(currentCid))),
+      );
+    }
+    const lines = list.map((e, i) => `${i + 1}. ${i === idx ? "▶ " : ""}${(e && e.title) || ""}`);
+    const cur = idx >= 0 ? `当前集：第 ${idx + 1} 集 / 共 ${list.length} 集 · ${list[idx].title || videoTitle}\n` : "";
+    return `${cur}课程目录（仅标题与顺序，▶ 为当前集）：\n${lines.join("\n")}`;
+  }
+
+  async function callOutlineLLM(videoTitle, courseTitle, article, hint, glossary = [], options = {}) {
+    const catalogText = formatOutlineCatalog(options.catalog, options.currentBvid, options.currentCid, videoTitle);
+    const user =
+      `视频标题：${videoTitle}\n\n课程名称：${courseTitle || "（未知）"}${catalogText ? "\n\n" + catalogText : ""}` +
+      `\n\n精读文稿（本集，共 ${article.length} 段）：\n${JSON.stringify(article)}${glossaryHint(glossary)}${hint ? "\n\n" + hint : ""}`;
+    const json = await chatJson(P.OUTLINE_SYSTEM, user);
+    if (!json || !Array.isArray(json.sections)) throw new Error("LLM 输出格式异常");
     return json;
   }
 
-  // 引用校验：paragraph_ids 必须全部存在于输入文稿；非法条目丢弃
-  function validateOutline(json, article) {
-    const valid = new Set(article.map((p) => p.paragraph_id));
-    const filter = (list) =>
-      (list || []).filter(
-        (x) =>
-          x && Array.isArray(x.paragraph_ids) && x.paragraph_ids.length && x.paragraph_ids.every((id) => valid.has(id)),
-      );
-    const out = { ...json };
-    out.core_questions = filter(out.core_questions);
-    out.argument_structure = {
-      ...(out.argument_structure || {}),
-      nodes: filter(out.argument_structure.nodes),
-    };
-    out.key_concepts = filter(out.key_concepts);
-    out.key_judgments = filter(out.key_judgments);
-    out.misunderstanding_points = filter(out.misunderstanding_points);
-    return out;
+  function outlineSourceType(v) {
+    return v === "explicit" || v === "inferred" ? v : "inferred";
   }
 
-  // id 重编号（跨分块合并后统一）
+  // 程序校验（ADR 0013 §3.4）：引用有效 / 顺序单调 / 覆盖无洞；返回 { outline, problems }
+  function normalizeOutline(json, article, expectedIds = null) {
+    const order = new Map(article.map((p, i) => [p.paragraph_id, i]));
+    const expected = expectedIds || article.map((p) => p.paragraph_id);
+    const problems = [];
+    let dropped = 0;
+    const validIds = (raw) => {
+      if (!Array.isArray(raw) || !raw.length) return null;
+      const ids = [...new Set(raw.filter((id) => typeof id === "string" && order.has(id)))];
+      if (ids.length !== raw.length || !ids.length) return null;
+      return ids;
+    };
+
+    const cleanNode = (n) => {
+      if (!n || typeof n !== "object") {
+        dropped++;
+        return null;
+      }
+      const title = typeof n.title === "string" ? n.title.trim() : "";
+      const content = typeof n.content === "string" ? n.content.trim() : "";
+      const pids = validIds(n.paragraph_ids);
+      if (!title || !content || !pids) {
+        dropped++;
+        return null;
+      }
+      const node = {
+        title,
+        content,
+        source_type: outlineSourceType(n.source_type),
+        paragraph_ids: pids,
+        children: [],
+      };
+      const q = typeof n.question === "string" ? n.question.trim() : "";
+      if (q) node.question = q;
+      const kids = Array.isArray(n.children) ? n.children : [];
+      node.children = kids.map(cleanNode).filter(Boolean);
+      return node;
+    };
+
+    const sections = (Array.isArray(json.sections) ? json.sections : []).map(cleanNode).filter(Boolean);
+    if (!sections.length) problems.push("sections 为空");
+
+    // 顺序单调：前序遍历，节点所引段落最小下标非递减
+    let prevMin = -1;
+    let monotonic = true;
+    const covered = new Set();
+    const walk = (ns) => {
+      for (const n of ns) {
+        for (const id of n.paragraph_ids) covered.add(id);
+        const min = Math.min(...n.paragraph_ids.map((id) => order.get(id)));
+        if (min < prevMin) monotonic = false;
+        prevMin = Math.max(prevMin, min);
+        walk(n.children);
+      }
+    };
+    walk(sections);
+    if (!monotonic) problems.push("节点顺序与段落顺序不一致（前序段落下标回落）");
+
+    // 覆盖：全部节点引用 ∪ omitted_paragraphs = 当前文稿全部段落
+    const omitted = [];
+    for (const o of Array.isArray(json.omitted_paragraphs) ? json.omitted_paragraphs : []) {
+      const pids = validIds(o && o.paragraph_ids);
+      const reason = o && typeof o.reason === "string" ? o.reason.trim() : "";
+      if (!pids || !reason) {
+        dropped++;
+        continue;
+      }
+      omitted.push({ paragraph_ids: pids, reason });
+      for (const id of pids) covered.add(id);
+    }
+    const expectedSet = new Set(expected);
+    const missing = expected.filter((id) => expectedSet.has(id) && !covered.has(id));
+    if (missing.length) problems.push(`未覆盖段落：${missing.slice(0, 8).join("、")}`);
+
+    let coreQuestion = null;
+    const cq = json.core_question;
+    if (cq && typeof cq.question === "string" && cq.question.trim()) {
+      const pids = validIds(cq.paragraph_ids);
+      if (pids) {
+        coreQuestion = {
+          question: cq.question.trim(),
+          source_type: outlineSourceType(cq.source_type),
+          paragraph_ids: pids,
+        };
+      } else dropped++;
+    } else dropped++;
+
+    let coursePosition = {
+      position: "",
+      role: "",
+      relation_to_previous: [],
+      relation_to_following: [],
+      source_type: "catalog_inferred",
+      paragraph_ids: [],
+    };
+    const cp = json.course_position;
+    if (cp && typeof cp.position === "string" && cp.position.trim()) {
+      const rel = (arr) =>
+        Array.isArray(arr)
+          ? arr.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())
+          : [];
+      let sourceType = cp.source_type === "explicit" ? "explicit" : "catalog_inferred";
+      let pids = sourceType === "explicit" ? validIds(cp.paragraph_ids) : [];
+      if (sourceType === "explicit" && !pids) {
+        sourceType = "catalog_inferred";
+        pids = [];
+      }
+      coursePosition = {
+        position: cp.position.trim(),
+        role: typeof cp.role === "string" ? cp.role.trim() : "",
+        relation_to_previous: rel(cp.relation_to_previous),
+        relation_to_following: rel(cp.relation_to_following),
+        source_type: sourceType,
+        paragraph_ids: pids || [],
+      };
+    }
+
+    const KINDS = new Set(["structure", "attribution", "concept", "other"]);
+    const unresolved = [];
+    for (const u of Array.isArray(json.unresolved) ? json.unresolved : []) {
+      const pids = validIds(u && u.paragraph_ids);
+      const text = u && typeof u.text === "string" ? u.text.trim() : "";
+      const reason = u && typeof u.reason === "string" ? u.reason.trim() : "";
+      if (!pids || !text || !reason) {
+        dropped++;
+        continue;
+      }
+      unresolved.push({
+        paragraph_ids: pids,
+        kind: KINDS.has(u.kind) ? u.kind : "other",
+        text,
+        reason,
+      });
+      if (unresolved.length >= 3) break;
+    }
+
+    const theme = typeof json.theme === "string" ? json.theme.trim() : "";
+    if (!theme) problems.push("theme 为空");
+    if (dropped) problems.push(`已丢弃 ${dropped} 个引用无效或字段缺失的条目`);
+
+    return {
+      outline: {
+        theme,
+        core_question: coreQuestion,
+        course_position: coursePosition,
+        sections,
+        omitted_paragraphs: omitted,
+        unresolved,
+      },
+      problems,
+    };
+  }
+
+  // id 重编号（树前序 node_id / unresolved uid）+ unresolved 状态兜底
   function renumberOutline(json) {
-    const out = { ...json, argument_structure: { ...(json.argument_structure || {}) } };
-    out.core_questions = (out.core_questions || []).map((x, i) => ({
-      ...x,
-      question_id: "q" + String(i + 1).padStart(3, "0"),
-    }));
-    out.argument_structure.nodes = (out.argument_structure.nodes || []).map((x, i) => ({
-      ...x,
-      node_id: "n" + String(i + 1).padStart(3, "0"),
-    }));
-    out.key_concepts = (out.key_concepts || []).map((x, i) => ({
-      ...x,
-      concept_id: "k" + String(i + 1).padStart(3, "0"),
-    }));
-    out.key_judgments = (out.key_judgments || []).map((x, i) => ({
-      ...x,
-      judgment_id: "j" + String(i + 1).padStart(3, "0"),
-    }));
-    out.misunderstanding_points = (out.misunderstanding_points || []).map((x, i) => ({
-      ...x,
-      misunderstanding_id: "m" + String(i + 1).padStart(3, "0"),
-    }));
-    return out;
+    let n = 0;
+    const walk = (nodes) =>
+      (nodes || []).map((x) => {
+        const out = { ...x, node_id: "n" + String(++n).padStart(3, "0") };
+        out.children = walk(x.children || []);
+        return out;
+      });
+    return {
+      ...json,
+      sections: walk(json.sections || []),
+      unresolved: (json.unresolved || []).map((u, i) => ({
+        ...u,
+        uid: "u" + String(i + 1).padStart(3, "0"),
+        status: u.status || "pending",
+      })),
+    };
   }
 
   function mergeOutlines(a, b) {
-    const dedupe = (arr, key) => {
-      const seen = new Set();
-      return (arr || []).filter((x) => {
-        const k = String(x[key] || "").trim();
-        if (!k || seen.has(k)) return false;
-        seen.add(k);
-        return true;
-      });
-    };
     return {
-      one_sentence_summary: a.one_sentence_summary || b.one_sentence_summary || "",
-      course_position: b.course_position ||
-        a.course_position || { description: "unknown", source_type: "inferred", confidence: "low" },
-      core_questions: dedupe([...(a.core_questions || []), ...(b.core_questions || [])], "question"),
-      argument_structure: {
-        structure_origin: a.argument_structure.structure_origin || "inferred",
-        description: [a.argument_structure.description, b.argument_structure.description].filter(Boolean).join("；"),
-        nodes: [...(a.argument_structure.nodes || []), ...(b.argument_structure.nodes || [])],
-      },
-      key_concepts: dedupe([...(a.key_concepts || []), ...(b.key_concepts || [])], "name"),
-      key_judgments: dedupe([...(a.key_judgments || []), ...(b.key_judgments || [])], "content"),
-      misunderstanding_points: [...(a.misunderstanding_points || []), ...(b.misunderstanding_points || [])],
-      quality_report: {
-        invented_structure: !!(a.quality_report?.invented_structure || b.quality_report?.invented_structure),
-        unresolved_items: [
-          ...(a.quality_report?.unresolved_items || []),
-          ...(b.quality_report?.unresolved_items || []),
-        ],
-      },
+      theme: a.theme || b.theme || "",
+      core_question: a.core_question || b.core_question || null,
+      course_position: a.course_position || b.course_position || null,
+      sections: [...(a.sections || []), ...(b.sections || [])],
+      omitted_paragraphs: [...(a.omitted_paragraphs || []), ...(b.omitted_paragraphs || [])],
+      unresolved: [...(a.unresolved || []), ...(b.unresolved || [])].slice(0, 3),
     };
+  }
+
+  function outlineRetryHint(problems) {
+    return `上一轮存在问题，请修正后重新输出完整 JSON：${problems.slice(0, 5).join("；")}`;
   }
 
   async function generateOutline(videoTitle, document, courseTitle, options = {}) {
     const article = normalizeDocumentForOutline(document);
     if (!article) throw new Error("需先生成精读文稿");
     const glossary = options.glossary || [];
+    const ctx = { catalog: options.catalog, currentBvid: options.currentBvid, currentCid: options.currentCid };
     const totalChars = JSON.stringify(article).length;
-    if (totalChars <= MAX_CALL_CHARS) {
-      let json = await callOutlineLLM(videoTitle, courseTitle, article, "", glossary);
-      let v = validateOutline(json, article);
-      const dropped =
-        (json.core_questions || []).length -
-        v.core_questions.length +
-        (json.argument_structure.nodes.length - v.argument_structure.nodes.length) +
-        ((json.key_concepts || []).length - v.key_concepts.length) +
-        ((json.key_judgments || []).length - v.key_judgments.length);
-      if (dropped > 0) {
-        json = await callOutlineLLM(
-          videoTitle,
-          courseTitle,
-          article,
-          "上一轮存在无效 paragraph_id，请只引用输入文稿中的段落",
-          glossary,
-        );
-        v = validateOutline(json, article);
+
+    if (totalChars <= OUTLINE_MAX_CHARS) {
+      let raw = await callOutlineLLM(videoTitle, courseTitle, article, "", glossary, ctx);
+      let res = normalizeOutline(raw, article);
+      if (res.problems.length) {
+        raw = await callOutlineLLM(videoTitle, courseTitle, article, outlineRetryHint(res.problems), glossary, ctx);
+        res = normalizeOutline(raw, article);
       }
-      return renumberOutline(v);
+      return renumberOutline(res.outline);
     }
-    // 长文稿：按字符均分段落组，组间重叠末尾 2 段，逐组生成后合并
+
+    // 超长文稿：按段落分组（组间重叠末尾 2 段）逐组生成后合并（极少触发）
     const groups = [];
-    let group = [],
-      chars = 0;
+    let group = [];
+    let chars = 0;
     for (const p of article) {
       const c = JSON.stringify(p).length;
-      if (group.length && chars + c > MAX_CALL_CHARS) {
+      if (group.length && chars + c > OUTLINE_MAX_CHARS) {
         groups.push(group);
         group = [];
         chars = 0;
@@ -464,8 +590,16 @@
     if (group.length) groups.push(group);
     for (let i = 1; i < groups.length; i++) groups[i] = [...groups[i - 1].slice(-OVERLAP_PARAGRAPHS), ...groups[i]];
     const merged = [];
-    for (const g of groups)
-      merged.push(validateOutline(await callOutlineLLM(videoTitle, courseTitle, g, "", glossary), article));
+    for (const g of groups) {
+      const ids = g.map((p) => p.paragraph_id);
+      let raw = await callOutlineLLM(videoTitle, courseTitle, g, "", glossary, ctx);
+      let res = normalizeOutline(raw, article, ids);
+      if (res.problems.length) {
+        raw = await callOutlineLLM(videoTitle, courseTitle, g, outlineRetryHint(res.problems), glossary, ctx);
+        res = normalizeOutline(raw, article, ids);
+      }
+      merged.push(res.outline);
+    }
     return renumberOutline(merged.reduce(mergeOutlines));
   }
 

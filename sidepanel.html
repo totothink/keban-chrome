@@ -762,6 +762,72 @@
         margin: 10px 0 4px;
         color: #257de0;
       }
+      .outline-node {
+        margin: 2px 0;
+      }
+      .outline-node > summary {
+        cursor: pointer;
+        padding: 6px 8px;
+        border-radius: 6px;
+        list-style: none;
+      }
+      .outline-node > summary::-webkit-details-marker {
+        display: none;
+      }
+      .outline-node > summary::before {
+        content: "▸";
+        display: inline-block;
+        width: 12px;
+        color: #9499a0;
+        font-size: 10px;
+      }
+      .outline-node[open] > summary::before {
+        content: "▾";
+      }
+      .outline-node > summary:hover {
+        background: #f6f7f8;
+      }
+      .outline-node .outline-q {
+        display: block;
+        margin-top: 2px;
+        font-size: 12px;
+        line-height: 1.55;
+        color: #5c6270;
+        font-weight: 400;
+      }
+      .outline-node-body {
+        padding: 0 8px 4px 20px;
+      }
+      .outline-children {
+        margin: 2px 0 0 2px;
+        padding-left: 10px;
+        border-left: 2px solid #eef0f2;
+      }
+      .outline-unresolved {
+        margin: 10px 0 4px;
+        padding: 8px 10px;
+        border: 1px solid #f0d9b5;
+        border-radius: 8px;
+        background: #fffaf2;
+        font-size: 11px;
+        line-height: 1.6;
+        color: #8a5a1a;
+      }
+      .outline-unresolved-head {
+        font-weight: 600;
+        margin-bottom: 4px;
+      }
+      .outline-unresolved-item {
+        margin-top: 3px;
+      }
+      .outline-edit-node {
+        margin-top: 6px;
+      }
+      .outline-edit-node .outline-edit-node {
+        margin-left: 12px;
+        padding-left: 8px;
+        border-left: 2px solid #eef0f2;
+      }
       .gen-area {
         text-align: center;
         padding: 16px 0;

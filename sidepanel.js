@@ -589,7 +589,7 @@
       corrections = d?.ok && Array.isArray(d.corrections) ? d.corrections : [];
       unresolved = d?.ok && Array.isArray(d.unresolved) ? d.unresolved.filter(isOpenUnresolved) : [];
       const o = await send({ type: "GET_OUTLINE", bvid: info.bvid, cid: info.cid });
-      outlineNodes = o?.ok && o.nodes && !Array.isArray(o.nodes) && o.nodes.argument_structure ? o.nodes : null;
+      outlineNodes = o?.ok ? normalizeOutlineShape(o.nodes) : null;
       fromPublic.outline = !!o?.fromPublic;
       outlineStale = !!o?.stale;
       outlineManuallyEdited = !!o?.manuallyEdited;
@@ -840,59 +840,38 @@
       return t ? ` \`(${fmt(t.time)}–${fmt(t.end)})\`` : "";
     };
     const s = outlineNodes;
-    if (s.one_sentence_summary) {
-      lines.push("## 一句话概括", "", s.one_sentence_summary, "");
+    if (s.theme) lines.push("## 本集主题", "", s.theme, "");
+    if (s.core_question?.question) {
+      lines.push(
+        "## 本集核心问题",
+        "",
+        `- ${s.core_question.question}${timeRange(s.core_question.paragraph_ids)}${srcLabel(s.core_question.source_type)}`,
+        "",
+      );
     }
-    if (s.core_questions?.length) {
-      lines.push("## 核心问题", "");
-      s.core_questions.forEach((q) => {
-        lines.push(
-          `- ${q.importance === "primary" ? "**[核心]** " : ""}${q.question}${timeRange(q.paragraph_ids)}${srcLabel(q.source_type)}`,
-        );
-      });
-      lines.push("");
-    }
-    if (s.argument_structure?.nodes?.length) {
-      lines.push("## 论证结构", "");
-      if (s.argument_structure.description) {
-        lines.push(`> ${s.argument_structure.description}`, "");
-      }
-      s.argument_structure.nodes.forEach((n, i) => {
-        lines.push(
-          `### ${i + 1}. ${n.title}${NODE_TYPE_LABELS[n.node_type] ? ` [${NODE_TYPE_LABELS[n.node_type]}]` : ""}${timeRange(n.paragraph_ids)}${srcLabel(n.source_type)}`,
-        );
-        if (n.content) {
+    if (s.sections?.length) {
+      lines.push("## 授课思路", "");
+      const walk = (nodes, prefix) => {
+        nodes.forEach((n, i) => {
+          const num = prefix ? `${prefix}.${i + 1}` : `${i + 1}`;
+          lines.push(`### ${num}. ${n.title}${timeRange(n.paragraph_ids)}${srcLabel(n.source_type)}`);
+          if (n.question) lines.push(`> ${n.question}`);
+          if (n.content) {
+            lines.push("");
+            n.content.split("\n").forEach((t) => t.trim() && lines.push(t.trim()));
+          }
           lines.push("");
-          n.content.split("\n").forEach((p) => p.trim() && lines.push(p.trim()));
-        }
-        lines.push("");
-      });
+          walk(n.children || [], num);
+        });
+      };
+      walk(s.sections, "");
     }
-    if (s.key_concepts?.length) {
-      lines.push("## 关键概念", "");
-      s.key_concepts.forEach((k) => {
-        lines.push(`- **${k.name}**${timeRange(k.paragraph_ids)}`);
-        const parts = [];
-        if (k.explanation) parts.push(k.explanation);
-        if (k.distinction) parts.push(`辨析：${k.distinction}`);
-        parts.forEach((p) => p.split("\n").forEach((l) => l.trim() && lines.push(`  ${l.trim()}`)));
-        lines.push("");
-      });
-    }
-    if (s.key_judgments?.length) {
-      lines.push("## 关键判断", "");
-      s.key_judgments.forEach((j) => {
-        lines.push(`- ${j.content}${timeRange(j.paragraph_ids)}${srcLabel(j.source_type)}`);
+    if (s.unresolved?.length) {
+      lines.push("## 纲要待核实", "");
+      s.unresolved.forEach((u) => {
+        lines.push(`- ${u.text}${timeRange(u.paragraph_ids)}——${u.reason || ""}`);
       });
       lines.push("");
-    }
-    if (s.misunderstanding_points?.length) {
-      lines.push("## 易误解点", "");
-      s.misunderstanding_points.forEach((m) => {
-        lines.push(`- **${m.description}**${timeRange(m.paragraph_ids)}`);
-        if (m.clarification) lines.push(`  澄清：${m.clarification}`);
-        lines.push("");
-      });
     }
     const md = lines.join("\n");
     const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
@@ -928,178 +907,176 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 30000);
   }
 
-  function outlineItemHtml(item) {
-    return `
-      <div class="doc-line">
-        <div class="doc-title">${item.title}${item.badge ? ` <span style="font-size:10px;color:#9499a0;font-weight:400">${item.badge}</span>` : ""}${srcMark(item.source)}</div>
-        ${item.content ? `<div class="card-body">${item.content}</div>` : ""}
-        ${item.time !== null ? `<div class="card-meta">${fmt(item.time)}–${fmt(item.end || item.time)} <button class="watch" data-t="${item.time}" type="button">观看</button></div>` : ""}
-      </div>`;
+  // 纲要结构归一：新结构（theme / sections 树）直接用；旧扁平结构转成新结构（ADR 0013 §3.5）
+  function normalizeOutlineShape(o) {
+    if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+    if (Array.isArray(o.sections)) return o;
+    if (!("argument_structure" in o) && !("one_sentence_summary" in o)) return null;
+    const cqs = Array.isArray(o.core_questions) ? o.core_questions : [];
+    const primary = cqs.find((q) => q && q.importance === "primary") || cqs[0];
+    const pos = o.course_position || {};
+    return {
+      theme: o.one_sentence_summary || "",
+      core_question: primary
+        ? {
+            question: primary.question || "",
+            source_type: primary.source_type === "explicit" ? "explicit" : "inferred",
+            paragraph_ids: Array.isArray(primary.paragraph_ids) ? primary.paragraph_ids : [],
+          }
+        : null,
+      course_position: {
+        position: pos.description && pos.description !== "unknown" ? pos.description : "",
+        role: "",
+        relation_to_previous: Array.isArray(pos.relation_to_previous) ? pos.relation_to_previous : [],
+        relation_to_following: Array.isArray(pos.relation_to_following) ? pos.relation_to_following : [],
+        source_type: pos.source_type === "explicit" ? "explicit" : "catalog_inferred",
+        paragraph_ids: [],
+      },
+      sections: (o.argument_structure?.nodes || []).map((n) => ({
+        title: n.title || "",
+        content: n.content || "",
+        source_type: n.source_type === "explicit" ? "explicit" : "inferred",
+        paragraph_ids: Array.isArray(n.paragraph_ids) ? n.paragraph_ids : [],
+        children: [],
+      })),
+      omitted_paragraphs: [],
+      unresolved: [],
+    };
   }
 
-  // 新格式核心纲要（结构化）：一句话概括 + 分节渲染，时间由 paragraph_ids 反查精读文稿段落
-  const NODE_TYPE_LABELS = {
-    question: "设问",
-    background: "背景",
-    concept: "概念",
-    argument: "论证",
-    evidence: "论据",
-    example: "案例",
-    analysis: "分析",
-    transition: "转折",
-    conclusion: "结论",
-    other: "其他",
-  };
+  // 新格式核心纲要：本集主题 + 核心问题 + 授课思路树（可展开/收起），时间由 paragraph_ids 反查精读文稿段落
+  function outlineTimeHtml(ids) {
+    const t = timeOf(ids);
+    return t
+      ? `<div class="card-meta">${fmt(t.time)}–${fmt(t.end)} <button class="watch" data-t="${t.time}" type="button">观看</button></div>`
+      : "";
+  }
+
+  function outlineNodeHtml(n) {
+    const kids = Array.isArray(n.children) ? n.children : [];
+    return `<details class="outline-node" open>
+      <summary>
+        <span class="doc-title">${escHtml(n.title || "")}${srcMark(n.source_type)}</span>
+        ${n.question ? `<span class="outline-q">${escHtml(n.question)}</span>` : ""}
+      </summary>
+      <div class="outline-node-body">
+        ${n.content ? `<div class="card-body">${escHtml(n.content)}</div>` : ""}
+        ${outlineTimeHtml(n.paragraph_ids)}
+        ${kids.length ? `<div class="outline-children">${kids.map((c) => outlineNodeHtml(c)).join("")}</div>` : ""}
+      </div>
+    </details>`;
+  }
 
   function outlineStructuredHtml(s) {
-    const mk = (title, content, ids, badge, source) => {
-      const t = timeOf(ids);
-      return { title, content, badge, source, time: t ? t.time : null, end: t ? t.end : null };
-    };
-    const sections = [];
-    if (s.core_questions?.length)
-      sections.push([
-        "核心问题",
-        s.core_questions.map((q) =>
-          mk(q.question, "", q.paragraph_ids, q.importance === "primary" ? "核心" : "次要", q.source_type),
-        ),
-      ]);
-    if (s.argument_structure?.nodes?.length)
-      sections.push([
-        "论证结构",
-        s.argument_structure.nodes.map((n) =>
-          mk(n.title, n.content, n.paragraph_ids, NODE_TYPE_LABELS[n.node_type] || "", n.source_type),
-        ),
-      ]);
-    if (s.key_concepts?.length)
-      sections.push([
-        "关键概念",
-        s.key_concepts.map((k) =>
-          mk(k.name, k.explanation + (k.distinction ? "\n" + k.distinction : ""), k.paragraph_ids, "", "explicit"),
-        ),
-      ]);
-    if (s.key_judgments?.length)
-      sections.push(["关键判断", s.key_judgments.map((j) => mk(j.content, "", j.paragraph_ids, "", j.source_type))]);
-    if (s.misunderstanding_points?.length)
-      sections.push([
-        "易误解点",
-        s.misunderstanding_points.map((m) => mk(m.description, m.clarification, m.paragraph_ids, "", "explicit")),
-      ]);
-    const summary = s.one_sentence_summary
-      ? `<div class="doc-line"><div class="doc-title">一句话概括</div><div class="card-body">${s.one_sentence_summary}</div></div>`
-      : "";
-    return (
-      summary +
-      sections
-        .map(([label, items]) => `<div class="chapter-title">${label}</div>${items.map(outlineItemHtml).join("")}`)
-        .join("")
+    const parts = [];
+    parts.push(
+      `<div class="doc-line"><div class="doc-title">本集主题</div><div class="card-body">${escHtml(s.theme || "")}</div></div>`,
     );
-  }
-
-  function outlineList(draft, key) {
-    return key === "argument_nodes" ? draft.argument_structure?.nodes || [] : draft[key] || [];
-  }
-
-  function setOutlineList(draft, key, arr) {
-    if (key === "argument_nodes") {
-      draft.argument_structure = { ...(draft.argument_structure || {}), nodes: arr };
-    } else {
-      draft[key] = arr;
+    const q = s.core_question;
+    if (q?.question) {
+      parts.push(`<div class="chapter-title">本集核心问题</div>
+        <div class="doc-line"><div class="doc-title">${escHtml(q.question)}${srcMark(q.source_type)}</div>${outlineTimeHtml(q.paragraph_ids)}</div>`);
     }
+    if (s.sections?.length) {
+      parts.push(`<div class="chapter-title">授课思路</div>${s.sections.map((n) => outlineNodeHtml(n)).join("")}`);
+    }
+    if (s.unresolved?.length) {
+      parts.push(
+        `<div class="outline-unresolved"><div class="outline-unresolved-head">纲要待核实 ${s.unresolved.length} 条</div>${s.unresolved
+          .map((u) => {
+            const t = timeOf(u.paragraph_ids);
+            return `<div class="outline-unresolved-item">${escHtml(u.text || "")}${u.reason ? `——${escHtml(u.reason)}` : ""}${t ? ` <button class="watch" data-t="${t.time}" type="button">观看</button>` : ""}</div>`;
+          })
+          .join("")}</div>`,
+      );
+    }
+    return parts.join("");
   }
 
-  function outlineBlankItem(key) {
-    if (key === "core_questions")
-      return { question_id: "", question: "新问题", importance: "secondary", source_type: "inferred", paragraph_ids: [] };
-    if (key === "argument_nodes")
-      return {
-        node_id: "",
-        title: "新节点",
-        content: "",
-        node_type: "other",
-        source_type: "inferred",
-        relation_to_previous: "sequence",
-        paragraph_ids: [],
-      };
-    if (key === "key_concepts")
-      return { concept_id: "", name: "新概念", explanation: "", distinction: "", paragraph_ids: [] };
-    if (key === "key_judgments") return { judgment_id: "", content: "新判断", source_type: "inferred", paragraph_ids: [] };
-    return { description: "新易误解点", clarification: "", paragraph_ids: [] };
+  function outlineNodeAt(root, path) {
+    if (path === "" || path == null) return null;
+    const idx = String(path).split(".").map(Number);
+    let list = root.sections || [];
+    let node = null;
+    for (let i = 0; i < idx.length; i++) {
+      node = list[idx[i]];
+      if (!node) return null;
+      if (i < idx.length - 1) list = node.children || [];
+    }
+    return node;
   }
 
-  function outlineTextInput(listKey, idx, prop, value, placeholder = "", multiline = false) {
-    const attrs = `data-o-list="${listKey}" data-o-idx="${idx}" data-o-prop="${prop}"`;
+  function outlineTextInput(path, prop, value, placeholder = "", multiline = false) {
+    const attrs = `data-o-node="${path}" data-o-prop="${prop}"`;
     if (multiline) {
       return `<textarea class="outline-input" ${attrs} rows="2" placeholder="${escHtml(placeholder)}">${escHtml(value)}</textarea>`;
     }
     return `<input class="outline-input" ${attrs} value="${escHtml(value)}" placeholder="${escHtml(placeholder)}">`;
   }
 
-  function outlineSourceSelect(listKey, idx, prop, value) {
-    return `<select class="outline-select" data-o-list="${listKey}" data-o-idx="${idx}" data-o-prop="${prop}">
-      <option value="explicit"${value !== "inferred" ? " selected" : ""}>老师明确表达</option>
-      <option value="inferred"${value === "inferred" ? " selected" : ""}>AI 归纳</option>
+  function outlineSourceSelect(path, prop, value) {
+    return `<select class="outline-select" data-o-node="${path}" data-o-prop="${prop}">
+      <option value="explicit"${value !== "inferred" ? " selected" : ""}>老师明确说出</option>
+      <option value="inferred"${value === "inferred" ? " selected" : ""}>整理者归纳</option>
     </select>`;
   }
 
-  function outlineEditListHtml(draft, key, label, renderItem) {
-    const arr = outlineList(draft, key);
-    return `<div class="outline-edit-section">
-      <div class="outline-edit-title">${label}</div>
-      ${arr.map((item, i) => `<div class="outline-edit-item">${renderItem(item || {}, i)}<div class="outline-edit-row"><button class="watch" data-o-del="${key}:${i}" type="button">删除</button></div></div>`).join("")}
-      <button class="btn" data-o-add="${key}" type="button">+ 添加</button>
+  function outlineEditNodeHtml(n, path) {
+    const kids = Array.isArray(n.children) ? n.children : [];
+    return `<div class="outline-edit-node">
+      <div class="outline-edit-item">
+        ${outlineTextInput(path, "title", n.title || "", "标题")}
+        ${outlineTextInput(path, "question", n.question || "", "问题（可选，content 要能回答它）")}
+        ${outlineTextInput(path, "content", n.content || "", "内容", true)}
+        <div class="outline-edit-row">
+          ${outlineSourceSelect(path, "source_type", n.source_type)}
+          <button class="watch" data-o-add="${path}" type="button">+ 子节点</button>
+          <button class="watch" data-o-del="${path}" type="button">删除</button>
+        </div>
+      </div>
+      ${kids.map((c, i) => outlineEditNodeHtml(c, `${path}.${i}`)).join("")}
     </div>`;
   }
 
   function outlineEditHtml(d) {
+    const cq = d.core_question || {};
     const pos = d.course_position || {};
-    const sections = [
-      `<div class="outline-edit-section"><div class="outline-edit-title">一句话概括</div><textarea class="outline-input" data-o-field="summary" rows="2">${escHtml(d.one_sentence_summary || "")}</textarea></div>`,
-      `<div class="outline-edit-section"><div class="outline-edit-title">课程位置</div><input class="outline-input" data-o-pos="description" value="${escHtml(pos.description === "unknown" ? "" : pos.description || "")}"></div>`,
-      outlineEditListHtml(d, "core_questions", "核心问题", (item, i) => {
-        return `${outlineTextInput("core_questions", i, "question", item.question || "")}
-          <div class="outline-edit-row">${outlineSourceSelect("core_questions", i, "source_type", item.source_type)}</div>`;
-      }),
-      outlineEditListHtml(d, "argument_nodes", "论证结构", (item, i) => {
-        return `${outlineTextInput("argument_nodes", i, "title", item.title || "")}
-          ${outlineTextInput("argument_nodes", i, "content", item.content || "", "", true)}
-          <div class="outline-edit-row">${outlineSourceSelect("argument_nodes", i, "source_type", item.source_type)}</div>`;
-      }),
-      outlineEditListHtml(d, "key_concepts", "关键概念", (item, i) => {
-        return `${outlineTextInput("key_concepts", i, "name", item.name || "")}
-          ${outlineTextInput("key_concepts", i, "explanation", item.explanation || "", "解释", true)}
-          ${outlineTextInput("key_concepts", i, "distinction", item.distinction || "", "辨析", true)}`;
-      }),
-      outlineEditListHtml(d, "key_judgments", "关键判断", (item, i) => {
-        return `${outlineTextInput("key_judgments", i, "content", item.content || "")}
-          <div class="outline-edit-row">${outlineSourceSelect("key_judgments", i, "source_type", item.source_type)}</div>`;
-      }),
-      outlineEditListHtml(d, "misunderstanding_points", "易误解点", (item, i) => {
-        return `${outlineTextInput("misunderstanding_points", i, "description", item.description || "")}
-          ${outlineTextInput("misunderstanding_points", i, "clarification", item.clarification || "", "澄清", true)}`;
-      }),
-    ];
-    return sections.join("");
+    return [
+      `<div class="outline-edit-section"><div class="outline-edit-title">本集主题</div><textarea class="outline-input" data-o-field="theme" rows="2">${escHtml(d.theme || "")}</textarea></div>`,
+      `<div class="outline-edit-section"><div class="outline-edit-title">本集核心问题</div>
+        <input class="outline-input" data-o-cq="question" value="${escHtml(cq.question || "")}">
+        <div class="outline-edit-row"><select class="outline-select" data-o-cq="source_type">
+          <option value="explicit"${cq.source_type !== "inferred" ? " selected" : ""}>老师明确说出</option>
+          <option value="inferred"${cq.source_type === "inferred" ? " selected" : ""}>整理者归纳</option>
+        </select></div></div>`,
+      `<div class="outline-edit-section"><div class="outline-edit-title">课程位置</div>
+        <input class="outline-input" data-o-pos="position" value="${escHtml(pos.position || "")}" placeholder="本集在课程里的位置">
+        <input class="outline-input" data-o-pos="role" value="${escHtml(pos.role || "")}" placeholder="本集在课程里的作用"></div>`,
+      `<div class="outline-edit-section"><div class="outline-edit-title">授课思路</div>
+        ${(d.sections || []).map((n, i) => outlineEditNodeHtml(n, String(i))).join("")}
+        <button class="btn" data-o-add="" type="button">+ 添加主要部分</button></div>`,
+    ].join("");
   }
 
   function syncOutlineDraftFromDom() {
     if (!outlineDraft) return;
-    const summary = document.querySelector('[data-o-field="summary"]');
-    if (summary) outlineDraft.one_sentence_summary = summary.value;
-    const pos = document.querySelector('[data-o-pos="description"]');
-    if (pos) {
-      outlineDraft.course_position = {
-        ...(outlineDraft.course_position || {}),
-        description: pos.value.trim() || "unknown",
+    const themeEl = document.querySelector('[data-o-field="theme"]');
+    if (themeEl) outlineDraft.theme = themeEl.value;
+    const cqQ = document.querySelector('[data-o-cq="question"]');
+    const cqS = document.querySelector('[data-o-cq="source_type"]');
+    if (cqQ || cqS) {
+      outlineDraft.core_question = {
+        question: cqQ ? cqQ.value : outlineDraft.core_question?.question || "",
+        source_type: cqS ? cqS.value : outlineDraft.core_question?.source_type || "inferred",
+        paragraph_ids: outlineDraft.core_question?.paragraph_ids || [],
       };
     }
-    document.querySelectorAll("[data-o-list][data-o-idx][data-o-prop]").forEach((input) => {
-      const listKey = input.dataset.oList;
-      const idx = Number(input.dataset.oIdx);
-      const prop = input.dataset.oProp;
-      const arr = outlineList(outlineDraft, listKey);
-      if (!arr[idx]) return;
-      arr[idx][prop] = input.value;
+    document.querySelectorAll("[data-o-pos]").forEach((inp) => {
+      outlineDraft.course_position = { ...(outlineDraft.course_position || {}), [inp.dataset.oPos]: inp.value.trim() };
+    });
+    document.querySelectorAll("[data-o-node][data-o-prop]").forEach((inp) => {
+      const node = outlineNodeAt(outlineDraft, inp.dataset.oNode);
+      if (node) node[inp.dataset.oProp] = inp.value;
     });
   }
 
@@ -1576,7 +1553,7 @@
     try {
       const r = await send({ type: "GENERATE_OUTLINE", snapshot });
       if (r?.ok && r.nodes && !Array.isArray(r.nodes)) {
-        outlineNodes = r.nodes;
+        outlineNodes = normalizeOutlineShape(r.nodes);
         outlineStale = false;
         outlineManuallyEdited = false;
         outlineEditing = false;
@@ -1852,23 +1829,28 @@
     render();
   }
 
-  function outlineEditAdd(key) {
+  function outlineEditAdd(path) {
     syncOutlineDraftFromDom();
     if (!outlineDraft) return;
-    const arr = outlineList(outlineDraft, key);
-    setOutlineList(outlineDraft, key, [...arr, outlineBlankItem(key)]);
+    const blank = { title: "新节点", content: "", source_type: "inferred", paragraph_ids: [], children: [] };
+    if (!path) {
+      outlineDraft.sections = [...(outlineDraft.sections || []), blank];
+    } else {
+      const node = outlineNodeAt(outlineDraft, path);
+      if (!node) return;
+      node.children = [...(node.children || []), blank];
+    }
     render();
   }
 
-  function outlineEditDelete(key, idx) {
+  function outlineEditDelete(path) {
     syncOutlineDraftFromDom();
-    if (!outlineDraft) return;
-    const arr = outlineList(outlineDraft, key);
-    setOutlineList(
-      outlineDraft,
-      key,
-      arr.filter((_, i) => i !== idx),
-    );
+    if (!outlineDraft || !path) return;
+    const parts = String(path).split(".").map(Number);
+    const idx = parts.pop();
+    const list = parts.length ? outlineNodeAt(outlineDraft, parts.join("."))?.children : outlineDraft.sections;
+    if (!Array.isArray(list)) return;
+    list.splice(idx, 1);
     render();
   }
 
@@ -1877,7 +1859,7 @@
     syncOutlineDraftFromDom();
     const r = await send({ type: "SAVE_OUTLINE", nodes: outlineDraft });
     if (r?.ok) {
-      outlineNodes = r.nodes;
+      outlineNodes = normalizeOutlineShape(r.nodes);
       outlineManuallyEdited = true;
       outlineEditing = false;
       outlineDraft = null;
@@ -2102,13 +2084,12 @@
     }
     const addOutlineBtn = e.target.closest("[data-o-add]");
     if (addOutlineBtn) {
-      outlineEditAdd(addOutlineBtn.dataset.oAdd);
+      outlineEditAdd(addOutlineBtn.dataset.oAdd || "");
       return;
     }
     const delOutlineBtn = e.target.closest("[data-o-del]");
     if (delOutlineBtn) {
-      const [key, idx] = String(delOutlineBtn.dataset.oDel).split(":");
-      outlineEditDelete(key, Number(idx));
+      outlineEditDelete(delOutlineBtn.dataset.oDel || "");
       return;
     }
     if (e.target.closest("#uploadSrt") || e.target.closest("[data-upload-srt]")) uploadSrtFlow();

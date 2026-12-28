@@ -8,7 +8,7 @@
     if (content.nodes !== undefined) {
       return content.nodes && typeof content.nodes === "object" && !Array.isArray(content.nodes) ? content.nodes : null;
     }
-    if ("argument_structure" in content || "one_sentence_summary" in content) return content;
+    if ("sections" in content || "argument_structure" in content || "one_sentence_summary" in content) return content;
     return null;
   }
 
@@ -686,7 +686,12 @@
     const sub = await window.kebanDB.getSubtitle(key);
     const subItems = sub?.items?.length ? sub.items : subsCache || [];
     const glossary = window.kebanPipeline.matchedGlossary(glossaryEntries, subItems);
-    const nodes = await window.kebanPipeline.generateOutline(info.part, doc.segments, info.title, { glossary });
+    const nodes = await window.kebanPipeline.generateOutline(info.part, doc.segments, info.title, {
+      glossary,
+      catalog: info.episodes || [],
+      currentBvid: info.bvid,
+      currentCid: info.cid,
+    });
     if (snapshot) await window.kebanDB.savePrevious(key);
     await window.kebanDB.saveOutlineGeneration(key, {
       outline: {
