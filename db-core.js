@@ -1,19 +1,30 @@
-// 课伴本地数据核心（ADR 0015：扩展 origin IndexedDB，运行于 background service worker）
-// ADR 0011：当前态 + 纠错账本；ADR 0007：owner_user_id 账号归属；content script 经 db.js 代理访问
+// 课伴本地数据核心（ADR 0015：扩展 origin，运行于 background service worker）
+// ADR 0016：单库（无 owner 槽位）+ courses / episodes 课程归属 + 备份导入；content script 经 db.js 代理访问
 (() => {
   const DB_NAME = "keban";
-  const DB_VERSION = 1;
+  const DB_VERSION = 2; // v2: 单库 schema + courses / episodes
+  const SCHEMA_VERSION = 3; // v3: 听课 studiedAt 提升到课程级
   const STORES = {
     subtitles: "subtitles",
     video_documents: "video_documents",
     video_analysis: "video_analysis",
   };
-  const DATA_STORES = [...Object.values(STORES), "corrections", "glossaries", "progress", "previous", "sync_state"];
-
-  // 存储键：登录账号用 "owner|rawKey"，未登录（匿名）用 rawKey
-  function contentKey(rawKey, owner) {
-    return owner ? `${owner}|${rawKey}` : rawKey;
-  }
+  const CONTENT_ENTRIES = [
+    [STORES.subtitles, "subtitle"],
+    [STORES.video_documents, "document"],
+    [STORES.video_analysis, "outline"],
+  ];
+  const SYNC_TYPES = ["subtitle", "document", "outline"];
+  const DATA_STORES = [
+    ...Object.values(STORES),
+    "corrections",
+    "glossaries",
+    "progress",
+    "previous",
+    "sync_state",
+    "courses",
+    "episodes",
+  ];
 
   async function currentOwner() {
     try {
@@ -25,44 +36,55 @@
     }
   }
 
-  let dbPromise = null;
+  let initPromise = null;
   function open() {
-    if (dbPromise) return dbPromise;
-    dbPromise = new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        for (const name of Object.values(STORES)) {
-          if (!db.objectStoreNames.contains(name)) {
-            const st = db.createObjectStore(name, { keyPath: "id", autoIncrement: true });
-            st.createIndex("latest", ["entityKey", "isLatest"]);
+    if (initPromise) return initPromise;
+    initPromise = (async () => {
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, DB_VERSION);
+        req.onupgradeneeded = () => {
+          const d = req.result;
+          for (const name of Object.values(STORES)) {
+            if (!d.objectStoreNames.contains(name)) {
+              const st = d.createObjectStore(name, { keyPath: "id", autoIncrement: true });
+              st.createIndex("latest", ["entityKey", "isLatest"]);
+              st.createIndex("videoKey", "videoKey");
+            }
+          }
+          if (!d.objectStoreNames.contains("corrections")) {
+            const st = d.createObjectStore("corrections", { keyPath: "id", autoIncrement: true });
             st.createIndex("videoKey", "videoKey");
           }
-        }
-        if (!db.objectStoreNames.contains("corrections")) {
-          const st = db.createObjectStore("corrections", { keyPath: "id", autoIncrement: true });
-          st.createIndex("videoKey", "videoKey");
-        }
-        if (!db.objectStoreNames.contains("glossaries")) {
-          db.createObjectStore("glossaries", { keyPath: "courseKey" });
-        }
-        if (!db.objectStoreNames.contains("progress")) {
-          db.createObjectStore("progress", { keyPath: "videoKey" });
-        }
-        if (!db.objectStoreNames.contains("previous")) {
-          db.createObjectStore("previous", { keyPath: "videoKey" });
-        }
-        if (!db.objectStoreNames.contains("sync_state")) {
-          db.createObjectStore("sync_state", { keyPath: "key" });
-        }
-        if (!db.objectStoreNames.contains("meta")) {
-          db.createObjectStore("meta", { keyPath: "key" });
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
-    return dbPromise;
+          if (!d.objectStoreNames.contains("glossaries")) {
+            d.createObjectStore("glossaries", { keyPath: "courseKey" });
+          }
+          if (!d.objectStoreNames.contains("progress")) {
+            d.createObjectStore("progress", { keyPath: "videoKey" });
+          }
+          if (!d.objectStoreNames.contains("previous")) {
+            d.createObjectStore("previous", { keyPath: "videoKey" });
+          }
+          if (!d.objectStoreNames.contains("sync_state")) {
+            d.createObjectStore("sync_state", { keyPath: "key" });
+          }
+          if (!d.objectStoreNames.contains("courses")) {
+            d.createObjectStore("courses", { keyPath: "courseKey" });
+          }
+          if (!d.objectStoreNames.contains("episodes")) {
+            const st = d.createObjectStore("episodes", { keyPath: "videoKey" });
+            st.createIndex("courseKey", "courseKey");
+          }
+          if (!d.objectStoreNames.contains("meta")) {
+            d.createObjectStore("meta", { keyPath: "key" });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await ensureSchema(db);
+      return db;
+    })();
+    return initPromise;
   }
 
   function txDone(t) {
@@ -80,6 +102,224 @@
     });
   }
 
+  function omit(row, keys) {
+    const out = { ...row };
+    for (const k of keys) delete out[k];
+    return out;
+  }
+
+  async function readMeta(db) {
+    const rows = await reqResult(db.transaction("meta", "readonly").objectStore("meta").getAll());
+    const out = {};
+    for (const r of rows) out[r.key] = r.value !== undefined ? r.value : r;
+    return out;
+  }
+
+  // ---------- v1（带 owner 槽位）→ v2 单库：多槽位合并折叠 ----------
+  function ownerRank(owner, current) {
+    if (current != null && owner === current) return 3;
+    if (owner == null) return 2;
+    return 1;
+  }
+
+  function isValidVideoKey(key) {
+    const [bvid, cid] = String(key || "").split(":");
+    return !!(bvid && cid && bvid !== "undefined" && cid !== "undefined" && bvid !== "null" && cid !== "null");
+  }
+
+  function collapseLegacy(dump, current) {
+    const out = {};
+    for (const name of DATA_STORES) out[name] = [];
+
+    for (const [store] of CONTENT_ENTRIES) {
+      const best = new Map();
+      for (const r of dump[store] || []) {
+        if (!r || r.isLatest !== 1) continue;
+        const videoKey = r.videoKey || r.entityKey;
+        if (!isValidVideoKey(videoKey)) continue;
+        const score = ownerRank(r.owner_user_id ?? null, current);
+        const cur = best.get(videoKey);
+        if (!cur || score > cur.score || (score === cur.score && (r.updatedAt || 0) > (cur.row.updatedAt || 0))) {
+          best.set(videoKey, { score, row: r });
+        }
+      }
+      for (const [videoKey, { row }] of best) {
+        out[store].push({
+          ...omit(row, ["id", "owner_user_id", "entityKey"]),
+          videoKey,
+          entityKey: videoKey,
+          isLatest: 1,
+        });
+      }
+    }
+
+    {
+      const groups = new Map();
+      for (const r of dump.corrections || []) {
+        if (!r?.videoKey) continue;
+        const score = ownerRank(r.owner_user_id ?? null, current);
+        const g = groups.get(r.videoKey);
+        if (!g || score > g.score) groups.set(r.videoKey, { score, rows: [r] });
+        else if (score === g.score) g.rows.push(r);
+      }
+      for (const { rows } of groups.values()) {
+        for (const r of rows) out.corrections.push(omit(r, ["id", "owner_user_id"]));
+      }
+    }
+
+    {
+      const best = new Map();
+      for (const r of dump.glossaries || []) {
+        const raw = r.rawCourseKey || r.courseKey;
+        if (!raw) continue;
+        const score = ownerRank(r.owner_user_id ?? null, current);
+        const cur = best.get(raw);
+        if (
+          !cur ||
+          score > cur.score ||
+          (score === cur.score && (r.updatedAt || 0) > ((cur.row && cur.row.updatedAt) || 0))
+        ) {
+          best.set(raw, { score, row: { courseKey: raw, entries: r.entries || [], updatedAt: r.updatedAt || 0 } });
+        }
+      }
+      for (const { row } of best.values()) out.glossaries.push(row);
+    }
+
+    {
+      const best = new Map();
+      for (const r of dump.progress || []) {
+        const raw = r.rawVideoKey || r.videoKey;
+        if (!raw) continue;
+        const score = ownerRank(r.owner_user_id ?? null, current);
+        const cur = best.get(raw);
+        if (!cur || score > cur.score || (score === cur.score && (r.at || 0) > ((cur.row && cur.row.at) || 0))) {
+          best.set(raw, {
+            score,
+            row: { videoKey: raw, paragraph_id: r.paragraph_id, offset_ratio: r.offset_ratio, at: r.at },
+          });
+        }
+      }
+      for (const { row } of best.values()) out.progress.push(row);
+    }
+
+    {
+      const best = new Map();
+      for (const r of dump.previous || []) {
+        const raw = r.rawVideoKey || r.videoKey;
+        if (!raw) continue;
+        const score = ownerRank(r.owner_user_id ?? null, current);
+        const cur = best.get(raw);
+        if (
+          !cur ||
+          score > cur.score ||
+          (score === cur.score && (r.saved_at || 0) > ((cur.row && cur.row.saved_at) || 0))
+        ) {
+          best.set(raw, { score, row: { ...omit(r, ["rawVideoKey", "owner_user_id"]), videoKey: raw } });
+        }
+      }
+      for (const { row } of best.values()) out.previous.push(row);
+    }
+
+    {
+      const best = new Map();
+      for (const r of dump.sync_state || []) {
+        const raw = r.rawKey || r.key;
+        if (!raw) continue;
+        const score = ownerRank(r.owner_user_id ?? null, current);
+        const cur = best.get(raw);
+        if (
+          !cur ||
+          score > cur.score ||
+          (score === cur.score && (r.updated_at || 0) > ((cur.row && cur.row.updated_at) || 0))
+        ) {
+          best.set(raw, {
+            score,
+            row: {
+              ...omit(r, ["owner_user_id"]),
+              key: raw,
+              rawKey: raw,
+              videoKey: r.videoKey || raw.slice(0, raw.lastIndexOf(":")),
+            },
+          });
+        }
+      }
+      for (const { row } of best.values()) out.sync_state.push(row);
+    }
+
+    for (const r of dump.courses || []) {
+      if (r?.courseKey) out.courses.push(r);
+    }
+    for (const r of dump.episodes || []) {
+      if (r?.videoKey) out.episodes.push(r);
+    }
+    return out;
+  }
+
+  async function ensureSchema(db) {
+    const meta = await readMeta(db);
+    if (meta.schemaVersion === SCHEMA_VERSION) return;
+    if (meta.schemaVersion == null) {
+      // 首次创建（空库）或从 v1（带槽位）升级
+      const owner = await currentOwner();
+      const dump = {};
+      for (const name of DATA_STORES) {
+        dump[name] = await reqResult(db.transaction(name, "readonly").objectStore(name).getAll());
+      }
+      const anyRows = Object.values(dump).some((rows) => rows.length > 0);
+      if (anyRows) {
+        const collapsed = collapseLegacy(dump, owner);
+        const t = db.transaction(DATA_STORES, "readwrite");
+        for (const name of DATA_STORES) {
+          const st = t.objectStore(name);
+          st.clear();
+          for (const row of collapsed[name]) st.put(row);
+        }
+        await txDone(t);
+      }
+      const t2 = db.transaction("meta", "readwrite");
+      const ms = t2.objectStore("meta");
+      ms.put({ key: "schemaVersion", value: SCHEMA_VERSION });
+      if (!("synced_owner" in meta)) ms.put({ key: "synced_owner", value: owner });
+      await txDone(t2);
+      return;
+    }
+    if (meta.schemaVersion === 2) {
+      await migrateStudyToCourse(db);
+      const t = db.transaction("meta", "readwrite");
+      t.objectStore("meta").put({ key: "schemaVersion", value: SCHEMA_VERSION });
+      await txDone(t);
+    }
+  }
+
+  // v2→v3：听课从分集级（episodes.studiedAt）升到课程级（courses.studiedAt）
+  async function migrateStudyToCourse(db) {
+    const eps = await reqResult(db.transaction("episodes", "readonly").objectStore("episodes").getAll());
+    const withStudy = eps.filter((e) => e.studiedAt);
+    const t = db.transaction(["courses", "episodes"], "readwrite");
+    const es = t.objectStore("episodes");
+    for (const e of eps) {
+      if ("studiedAt" in e) {
+        const next = { ...e };
+        delete next.studiedAt;
+        es.put(next);
+      }
+    }
+    const byCourse = new Map();
+    for (const e of withStudy) {
+      if (!e.courseKey) continue;
+      byCourse.set(e.courseKey, Math.max(byCourse.get(e.courseKey) || 0, e.studiedAt));
+    }
+    const cs = t.objectStore("courses");
+    for (const [courseKey, at] of byCourse) {
+      const req = cs.get(courseKey);
+      req.onsuccess = () => {
+        const cur = req.result || { courseKey };
+        cs.put({ ...cur, studiedAt: Math.max(cur.studiedAt || 0, at) });
+      };
+    }
+    await txDone(t);
+  }
+
   function queueLatestPut(st, entityKey, data, videoKey) {
     const idx = st.index("latest");
     const req = idx.get(IDBKeyRange.only([entityKey, 1]));
@@ -88,7 +328,6 @@
       const base = cur ? { ...cur } : { createdAt: Date.now() };
       const row = { ...base, ...data, entityKey, isLatest: 1, updatedAt: Date.now() };
       if (videoKey) row.videoKey = videoKey;
-      if (row.owner_user_id === undefined) row.owner_user_id = cur ? (cur.owner_user_id ?? null) : null;
       if (data.version === undefined) row.version = Date.now();
       if (cur) row.id = cur.id;
       st.put(row);
@@ -113,21 +352,10 @@
     };
   }
 
-  // 当前上下文中某视频可见的最新记录：登录只看自己账号槽位；未登录先看匿名槽位，再看最近更新的账号槽位
   async function getLatestRow(store, videoKey) {
     const db = await open();
-    const owner = await currentOwner();
     const st = db.transaction(store, "readonly").objectStore(store);
-    if (owner) {
-      const row = await reqResult(st.index("latest").get(IDBKeyRange.only([contentKey(videoKey, owner), 1])));
-      return row && (row.owner_user_id ?? null) === owner ? row : null;
-    }
-    const rows = await reqResult(st.index("videoKey").getAll(IDBKeyRange.only(videoKey)));
-    const latest = rows.filter((r) => r.isLatest === 1);
-    if (!latest.length) return null;
-    const anon = latest.find((r) => (r.owner_user_id ?? null) === null);
-    if (anon) return anon;
-    return latest.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+    return (await reqResult(st.index("latest").get(IDBKeyRange.only([videoKey, 1])))) || null;
   }
 
   async function getSubtitle(videoKey) {
@@ -151,13 +379,11 @@
     fromCloud = false,
     extra = {},
   ) {
-    const owner = await currentOwner();
-    const entityKey = contentKey(videoKey, owner);
     const db = await open();
     const t = db.transaction(STORES.subtitles, "readwrite");
     queueLatestPut(
       t.objectStore(STORES.subtitles),
-      entityKey,
+      videoKey,
       {
         version: extra.version || Date.now(),
         source,
@@ -165,7 +391,6 @@
         fromPublic,
         title,
         fromCloud,
-        owner_user_id: owner,
         ...extra,
       },
       videoKey,
@@ -182,13 +407,11 @@
     fromCloud = false,
     extra = {},
   ) {
-    const owner = await currentOwner();
-    const entityKey = contentKey(videoKey, owner);
     const db = await open();
     const t = db.transaction(STORES.video_documents, "readwrite");
     queueLatestPut(
       t.objectStore(STORES.video_documents),
-      entityKey,
+      videoKey,
       {
         version: extra.version || Date.now(),
         segments,
@@ -198,7 +421,6 @@
         fromCloud,
         status: "ready",
         locallyEdited: false,
-        owner_user_id: owner,
       },
       videoKey,
     );
@@ -214,13 +436,11 @@
     meta = null,
     version = null,
   ) {
-    const owner = await currentOwner();
-    const entityKey = contentKey(videoKey, owner);
     const db = await open();
     const t = db.transaction(STORES.video_analysis, "readwrite");
     queueLatestPut(
       t.objectStore(STORES.video_analysis),
-      entityKey,
+      videoKey,
       {
         version: version || Date.now(),
         nodes: structure,
@@ -229,7 +449,6 @@
         title,
         fromCloud,
         status: "ready",
-        owner_user_id: owner,
       },
       videoKey,
     );
@@ -283,19 +502,16 @@
   }
 
   async function saveUserEdit(videoKey, correction, superseded = [], subtitle) {
-    const curSub = await getLatestRow(STORES.subtitles, videoKey);
     const curDoc = await getLatestRow(STORES.video_documents, videoKey);
-    const owner = curSub ? (curSub.owner_user_id ?? null) : await currentOwner();
-    const entityKey = curSub ? curSub.entityKey : contentKey(videoKey, owner);
     const db = await open();
     const names = ["corrections", STORES.subtitles, STORES.video_documents];
     const t = db.transaction(names, "readwrite");
     const corrStore = t.objectStore("corrections");
     for (const r of superseded) corrStore.put(r);
-    corrStore.add({ ...correction, videoKey, owner_user_id: owner });
+    corrStore.add({ ...correction, videoKey });
     queueLatestPut(
       t.objectStore(STORES.subtitles),
-      entityKey,
+      videoKey,
       {
         version: Date.now(),
         source: subtitle.source,
@@ -303,50 +519,28 @@
         fromPublic: !!subtitle.fromPublic,
         title: subtitle.title || null,
         fromCloud: false,
-        owner_user_id: owner,
       },
       videoKey,
     );
-    if (curDoc && (curDoc.owner_user_id ?? null) === owner)
-      queueMarkStale(t.objectStore(STORES.video_documents), curDoc.entityKey);
+    if (curDoc) queueMarkStale(t.objectStore(STORES.video_documents), videoKey);
     await txDone(t);
   }
 
   async function getGlossary(courseKey) {
     const db = await open();
-    const owner = await currentOwner();
-    const st = db.transaction("glossaries", "readonly").objectStore("glossaries");
-    if (owner) {
-      const rec = await reqResult(st.get(contentKey(courseKey, owner)));
-      return rec && (rec.owner_user_id ?? null) === owner ? rec : null;
-    }
-    const rows = await reqResult(st.getAll());
-    const hits = rows.filter((r) => (r.rawCourseKey || r.courseKey) === courseKey);
-    if (!hits.length) return null;
-    return (
-      hits.find((r) => (r.owner_user_id ?? null) === null) ||
-      hits.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0]
-    );
+    const rec = await reqResult(db.transaction("glossaries", "readonly").objectStore("glossaries").get(courseKey));
+    return rec || null;
   }
 
   async function saveGlossary(courseKey, entries) {
-    const owner = await currentOwner();
     const db = await open();
     const t = db.transaction("glossaries", "readwrite");
-    t.objectStore("glossaries").put({
-      courseKey: contentKey(courseKey, owner),
-      rawCourseKey: courseKey,
-      entries,
-      updatedAt: Date.now(),
-      owner_user_id: owner,
-    });
+    t.objectStore("glossaries").put({ courseKey, entries, updatedAt: Date.now() });
     await txDone(t);
   }
 
   // D8：文稿先落库，纲要另走 saveOutlineGeneration（两步各自落库）
   async function saveDocumentGeneration(videoKey, { subtitle, document, corrections = [] }) {
-    const owner = await currentOwner();
-    const entityKey = contentKey(videoKey, owner);
     const outlineRow = await getLatestRow(STORES.video_analysis, videoKey);
     const db = await open();
     const names = [STORES.subtitles, STORES.video_documents, STORES.video_analysis, "corrections"];
@@ -354,7 +548,7 @@
     const now = Date.now();
     queueLatestPut(
       t.objectStore(STORES.subtitles),
-      entityKey,
+      videoKey,
       {
         version: subtitle.version || now,
         source: subtitle.source,
@@ -362,13 +556,12 @@
         fromPublic: !!subtitle.fromPublic,
         title: subtitle.title || null,
         fromCloud: false,
-        owner_user_id: owner,
       },
       videoKey,
     );
     queueLatestPut(
       t.objectStore(STORES.video_documents),
-      entityKey,
+      videoKey,
       {
         version: now,
         segments: document.segments,
@@ -379,25 +572,21 @@
         status: "ready",
         staleIgnoredVersion: null,
         locallyEdited: false,
-        owner_user_id: owner,
       },
       videoKey,
     );
-    if (outlineRow && (outlineRow.owner_user_id ?? null) === owner)
-      queueMarkStale(t.objectStore(STORES.video_analysis), outlineRow.entityKey);
+    if (outlineRow) queueMarkStale(t.objectStore(STORES.video_analysis), videoKey);
     const corrStore = t.objectStore("corrections");
-    for (const c of corrections) corrStore.add({ ...c, videoKey, owner_user_id: owner, createdAt: c.createdAt || now });
+    for (const c of corrections) corrStore.add({ ...c, videoKey, createdAt: c.createdAt || now });
     await txDone(t);
   }
 
   async function saveOutlineGeneration(videoKey, { outline }) {
-    const owner = await currentOwner();
-    const entityKey = contentKey(videoKey, owner);
     const db = await open();
     const t = db.transaction(STORES.video_analysis, "readwrite");
     queueLatestPut(
       t.objectStore(STORES.video_analysis),
-      entityKey,
+      videoKey,
       {
         version: Date.now(),
         nodes: outline.nodes,
@@ -406,7 +595,6 @@
         title: outline.title || null,
         fromCloud: false,
         status: "ready",
-        owner_user_id: owner,
       },
       videoKey,
     );
@@ -420,13 +608,7 @@
     const hasDoc = !!(doc && Array.isArray(doc.segments) && doc.segments.length);
     const hasOutline = !!(outline && outline.nodes && !Array.isArray(outline.nodes));
     if (!hasDoc && !hasOutline) return false;
-    const owner = doc?.owner_user_id ?? outline?.owner_user_id ?? (await currentOwner()) ?? null;
-    const snap = {
-      videoKey: contentKey(videoKey, owner),
-      rawVideoKey: videoKey,
-      owner_user_id: owner,
-      saved_at: Date.now(),
-    };
+    const snap = { videoKey, saved_at: Date.now() };
     if (hasDoc) {
       snap.document = {
         segments: doc.segments,
@@ -452,26 +634,13 @@
 
   async function getPrevious(videoKey) {
     const db = await open();
-    const owner = await currentOwner();
-    const st = db.transaction("previous", "readonly").objectStore("previous");
-    if (owner) {
-      const snap = await reqResult(st.get(contentKey(videoKey, owner)));
-      return snap && (snap.owner_user_id ?? null) === owner ? snap : null;
-    }
-    const rows = await reqResult(st.getAll());
-    const hits = rows.filter((r) => (r.rawVideoKey || r.videoKey) === videoKey);
-    if (!hits.length) return null;
-    return (
-      hits.find((r) => (r.owner_user_id ?? null) === null) ||
-      hits.sort((a, b) => (b.saved_at || 0) - (a.saved_at || 0))[0]
-    );
+    const snap = await reqResult(db.transaction("previous", "readonly").objectStore("previous").get(videoKey));
+    return snap || null;
   }
 
   async function restorePrevious(videoKey) {
     const snap = await getPrevious(videoKey);
     if (!snap) return null;
-    const owner = (await currentOwner()) ?? snap.owner_user_id ?? null;
-    const entityKey = contentKey(videoKey, owner);
     const db = await open();
     const names = [STORES.video_documents, STORES.video_analysis, "previous"];
     const t = db.transaction(names, "readwrite");
@@ -479,7 +648,7 @@
     if (snap.document) {
       queueLatestPut(
         t.objectStore(STORES.video_documents),
-        entityKey,
+        videoKey,
         {
           version: now,
           segments: snap.document.segments,
@@ -489,17 +658,16 @@
           fromCloud: false,
           status: "ready",
           locallyEdited: false,
-          owner_user_id: owner,
         },
         videoKey,
       );
     } else {
-      queueDeleteLatest(t.objectStore(STORES.video_documents), entityKey);
+      queueDeleteLatest(t.objectStore(STORES.video_documents), videoKey);
     }
     if (snap.outline) {
       queueLatestPut(
         t.objectStore(STORES.video_analysis),
-        entityKey,
+        videoKey,
         {
           version: now,
           nodes: snap.outline.nodes,
@@ -508,34 +676,29 @@
           fromPublic: !!snap.outline.fromPublic,
           fromCloud: false,
           status: "ready",
-          owner_user_id: owner,
         },
         videoKey,
       );
     } else {
-      queueDeleteLatest(t.objectStore(STORES.video_analysis), entityKey);
+      queueDeleteLatest(t.objectStore(STORES.video_analysis), videoKey);
     }
-    t.objectStore("previous").delete(snap.videoKey);
+    t.objectStore("previous").delete(videoKey);
     await txDone(t);
     return { document: snap.document || null, outline: snap.outline || null };
   }
 
   async function listCorrections(videoKey) {
     const db = await open();
-    const owner = await currentOwner();
     const t = db.transaction("corrections", "readonly");
     const rows = await reqResult(t.objectStore("corrections").index("videoKey").getAll(IDBKeyRange.only(videoKey)));
-    return rows.filter((r) => owner == null || (r.owner_user_id ?? null) === owner).sort((a, b) => a.id - b.id);
+    return rows.sort((a, b) => a.id - b.id);
   }
 
   async function getCorrection(id) {
     const db = await open();
-    const owner = await currentOwner();
-    const t = db.transaction("corrections", "readonly");
-    const row = (await reqResult(t.objectStore("corrections").get(Number(id)))) || null;
-    if (!row) return null;
-    if (owner != null && (row.owner_user_id ?? null) !== owner) return null;
-    return row;
+    return (
+      (await reqResult(db.transaction("corrections", "readonly").objectStore("corrections").get(Number(id)))) || null
+    );
   }
 
   async function updateCorrection(id, patch) {
@@ -555,10 +718,7 @@
   }
 
   async function rejectCorrection(videoKey, correctionId, subtitle) {
-    const curSub = await getLatestRow(STORES.subtitles, videoKey);
     const curDoc = await getLatestRow(STORES.video_documents, videoKey);
-    const owner = curSub ? (curSub.owner_user_id ?? null) : await currentOwner();
-    const entityKey = curSub ? curSub.entityKey : contentKey(videoKey, owner);
     const db = await open();
     const names = ["corrections", STORES.subtitles, STORES.video_documents];
     const t = db.transaction(names, "readwrite");
@@ -572,7 +732,7 @@
       corrStore.put(result);
       queueLatestPut(
         t.objectStore(STORES.subtitles),
-        entityKey,
+        videoKey,
         {
           version: Date.now(),
           source: subtitle.source,
@@ -580,12 +740,10 @@
           fromPublic: !!subtitle.fromPublic,
           title: subtitle.title || null,
           fromCloud: false,
-          owner_user_id: owner,
         },
         videoKey,
       );
-      if (curDoc && (curDoc.owner_user_id ?? null) === owner)
-        queueMarkStale(t.objectStore(STORES.video_documents), curDoc.entityKey);
+      if (curDoc) queueMarkStale(t.objectStore(STORES.video_documents), videoKey);
     };
     await txDone(t);
     return result;
@@ -593,14 +751,13 @@
 
   async function clearCorrections(videoKey) {
     const db = await open();
-    const owner = await currentOwner();
     const t = db.transaction("corrections", "readwrite");
     const idx = t.objectStore("corrections").index("videoKey");
     const req = idx.openCursor(IDBKeyRange.only(videoKey));
     req.onsuccess = () => {
       const cur = req.result;
       if (cur) {
-        if (owner == null || (cur.value.owner_user_id ?? null) === owner) cur.delete();
+        cur.delete();
         cur.continue();
       }
     };
@@ -613,50 +770,30 @@
       if (!cur) continue;
       const db = await open();
       const t = db.transaction(name, "readwrite");
-      queueMarkStale(t.objectStore(name), cur.entityKey);
+      queueMarkStale(t.objectStore(name), videoKey);
       await txDone(t);
     }
   }
 
   async function getProgress(videoKey) {
     const db = await open();
-    const owner = await currentOwner();
-    const st = db.transaction("progress", "readonly").objectStore("progress");
-    if (owner) {
-      const row = await reqResult(st.get(contentKey(videoKey, owner)));
-      return row && (row.owner_user_id ?? null) === owner ? row : null;
-    }
-    const rows = await reqResult(st.getAll());
-    const hits = rows.filter((r) => (r.rawVideoKey || r.videoKey) === videoKey);
-    if (!hits.length) return null;
-    return hits.find((r) => (r.owner_user_id ?? null) === null) || hits.sort((a, b) => (b.at || 0) - (a.at || 0))[0];
+    const row = await reqResult(db.transaction("progress", "readonly").objectStore("progress").get(videoKey));
+    return row || null;
   }
 
   async function saveProgress(videoKey, { paragraph_id, offset_ratio = 0, at = Date.now() }) {
-    const owner = await currentOwner();
     const db = await open();
     const t = db.transaction("progress", "readwrite");
-    t.objectStore("progress").put({
-      videoKey: contentKey(videoKey, owner),
-      rawVideoKey: videoKey,
-      owner_user_id: owner,
-      paragraph_id,
-      offset_ratio,
-      at,
-    });
+    t.objectStore("progress").put({ videoKey, paragraph_id, offset_ratio, at });
     await txDone(t);
   }
 
   // ---------- 同步状态（按资料：videoKey:type） ----------
   async function listSyncStates() {
     const db = await open();
-    const owner = await currentOwner();
     const rows = await reqResult(db.transaction("sync_state", "readonly").objectStore("sync_state").getAll());
     const out = {};
-    for (const r of rows) {
-      if ((r.owner_user_id ?? null) !== owner) continue;
-      out[r.rawKey] = r;
-    }
+    for (const r of rows) out[r.rawKey] = r;
     return out;
   }
 
@@ -671,81 +808,50 @@
   }
 
   async function setSyncState(rawKey, patch) {
-    const owner = await currentOwner();
-    const key = contentKey(rawKey, owner);
     const db = await open();
     const t = db.transaction("sync_state", "readwrite");
     const st = t.objectStore("sync_state");
-    const req = st.get(key);
+    const req = st.get(rawKey);
     req.onsuccess = () => {
       const cur = req.result;
       const videoKey = rawKey.slice(0, rawKey.lastIndexOf(":"));
-      st.put({ ...(cur || {}), ...patch, key, rawKey, videoKey, owner_user_id: owner, updated_at: Date.now() });
+      st.put({ ...(cur || {}), ...patch, key: rawKey, rawKey, videoKey, updated_at: Date.now() });
     };
     await txDone(t);
   }
 
   async function listProgress() {
     const db = await open();
-    const owner = await currentOwner();
     const rows = await reqResult(db.transaction("progress", "readonly").objectStore("progress").getAll());
     const out = {};
-    for (const r of rows) {
-      const rowOwner = r.owner_user_id ?? null;
-      if (owner != null && rowOwner !== owner) continue;
-      const raw = r.rawVideoKey || r.videoKey;
-      if (owner == null && out[raw] && (out[raw]._owner === null || rowOwner !== null)) continue;
-      out[raw] = {
-        paragraph_id: r.paragraph_id,
-        offset_ratio: r.offset_ratio,
-        at: r.at,
-        _owner: rowOwner,
-      };
-    }
-    for (const k of Object.keys(out)) delete out[k]._owner;
+    for (const r of rows) out[r.videoKey] = { paragraph_id: r.paragraph_id, offset_ratio: r.offset_ratio, at: r.at };
     return out;
   }
 
-  function isValidVideoKey(key) {
-    const [bvid, cid] = String(key || "").split(":");
-    return !!(bvid && cid && bvid !== "undefined" && cid !== "undefined" && bvid !== "null" && cid !== "null");
-  }
-
-  // 列出当前上下文可见的全部视频最新内容，按 videoKey 聚合（全量同步用）
+  // 列出全部视频最新内容，按 videoKey 聚合（全量同步 / 管理页用）
   async function listLatest() {
     const db = await open();
-    const owner = await currentOwner();
     const out = {};
-    for (const [store, field] of [
-      [STORES.subtitles, "subtitle"],
-      [STORES.video_documents, "document"],
-      [STORES.video_analysis, "outline"],
-    ]) {
-      const t = db.transaction(store, "readonly");
-      const rows = await reqResult(t.objectStore(store).getAll());
+    for (const [store, field] of CONTENT_ENTRIES) {
+      const rows = await reqResult(db.transaction(store, "readonly").objectStore(store).getAll());
       for (const r of rows) {
         if (r.isLatest !== 1) continue;
-        if (owner != null && (r.owner_user_id ?? null) !== owner) continue;
         const key = r.videoKey || r.entityKey;
         if (!isValidVideoKey(key)) continue;
         if (!out[key]) out[key] = {};
-        if (owner == null && out[key][field] && (out[key][field].updatedAt || 0) >= (r.updatedAt || 0)) continue;
         out[key][field] = r;
       }
     }
     return out;
   }
 
-  // 当前上下文可见的内容集数与标题（同步状态用，不带正文）
   async function listContentTitles() {
     const db = await open();
-    const owner = await currentOwner();
     const out = {};
     for (const store of Object.values(STORES)) {
       const rows = await reqResult(db.transaction(store, "readonly").objectStore(store).getAll());
       for (const r of rows) {
         if (r.isLatest !== 1) continue;
-        if (owner != null && (r.owner_user_id ?? null) !== owner) continue;
         const key = r.videoKey || r.entityKey;
         if (!isValidVideoKey(key)) continue;
         if (!(key in out)) out[key] = r.title || null;
@@ -755,122 +861,6 @@
     return out;
   }
 
-  // 本机匿名（未登录时生成）内容，按 videoKey 聚合
-  async function listAnonymous() {
-    const db = await open();
-    const out = {};
-    for (const store of Object.values(STORES)) {
-      const rows = await reqResult(db.transaction(store, "readonly").objectStore(store).getAll());
-      for (const r of rows) {
-        if (r.isLatest !== 1) continue;
-        if ((r.owner_user_id ?? null) !== null) continue;
-        const key = r.videoKey || r.entityKey;
-        if (!isValidVideoKey(key)) continue;
-        if (!out[key]) out[key] = { videoKey: key, title: null };
-        if (!out[key].title && r.title) out[key].title = r.title;
-      }
-    }
-    return Object.values(out);
-  }
-
-  // 把本机匿名内容并入指定账号（打上账号标记，之后登录态可见并上传）
-  async function mergeAnonymous(owner) {
-    if (!owner) return { keys: [], glossaries: [] };
-    const db = await open();
-    const keys = new Set();
-    for (const store of Object.values(STORES)) {
-      const rows = await reqResult(db.transaction(store, "readonly").objectStore(store).getAll());
-      const anonRows = rows.filter((r) => (r.owner_user_id ?? null) === null);
-      if (!anonRows.length) continue;
-      const latestByKey = new Map();
-      for (const r of rows) if (r.isLatest === 1) latestByKey.set(r.entityKey, r);
-      const writes = [];
-      for (const r of anonRows) {
-        const videoKey = r.videoKey || r.entityKey;
-        if (!isValidVideoKey(videoKey)) continue;
-        const targetKey = contentKey(videoKey, owner);
-        if (r.isLatest === 1) {
-          const existing = latestByKey.get(targetKey);
-          if (existing) {
-            if ((r.updatedAt || 0) > (existing.updatedAt || 0)) {
-              keys.add(videoKey);
-              writes.push({ ...existing, isLatest: 0 });
-              writes.push({ ...r, entityKey: targetKey, owner_user_id: owner, videoKey });
-            } else {
-              writes.push({ ...r, isLatest: 0 });
-            }
-          } else {
-            keys.add(videoKey);
-            writes.push({ ...r, entityKey: targetKey, owner_user_id: owner, videoKey });
-          }
-        } else {
-          writes.push({ ...r, entityKey: targetKey, owner_user_id: owner, videoKey });
-        }
-      }
-      if (writes.length) {
-        const t = db.transaction(store, "readwrite");
-        const st = t.objectStore(store);
-        for (const w of writes) st.put(w);
-        await txDone(t);
-      }
-    }
-    const mergeKeyed = async (name, keyField, rawField, extra = () => ({})) => {
-      const rows = await reqResult(db.transaction(name, "readonly").objectStore(name).getAll());
-      const anonRows = rows.filter((r) => (r.owner_user_id ?? null) === null);
-      if (!anonRows.length) return [];
-      const existingKeys = new Set(
-        rows
-          .filter((r) => (r.owner_user_id ?? null) === owner)
-          .map((r) => contentKey(r[rawField] || r[keyField], owner)),
-      );
-      const t = db.transaction(name, "readwrite");
-      const st = t.objectStore(name);
-      const moved = [];
-      for (const r of anonRows) {
-        const raw = r[rawField] || r[keyField];
-        const targetKey = contentKey(raw, owner);
-        st.delete(r[keyField]);
-        if (!existingKeys.has(targetKey)) {
-          st.put({ ...r, [keyField]: targetKey, [rawField]: raw, owner_user_id: owner });
-          moved.push({ raw, row: r, ...extra(r) });
-        }
-      }
-      await txDone(t);
-      return moved;
-    };
-    await mergeKeyed("progress", "videoKey", "rawVideoKey");
-    const glossaries = (await mergeKeyed("glossaries", "courseKey", "rawCourseKey")).map(({ raw, row }) => ({
-      courseKey: raw,
-      entries: row.entries || [],
-    }));
-    await mergeKeyed("previous", "videoKey", "rawVideoKey");
-    {
-      const rows = await reqResult(db.transaction("sync_state", "readonly").objectStore("sync_state").getAll());
-      const anonRows = rows.filter((r) => (r.owner_user_id ?? null) === null);
-      if (anonRows.length) {
-        const existing = new Set(rows.filter((r) => (r.owner_user_id ?? null) === owner).map((r) => r.rawKey));
-        const t = db.transaction("sync_state", "readwrite");
-        const st = t.objectStore("sync_state");
-        for (const r of anonRows) {
-          st.delete(r.key);
-          if (!existing.has(r.rawKey)) {
-            st.put({ ...r, key: contentKey(r.rawKey, owner), owner_user_id: owner });
-          }
-        }
-        await txDone(t);
-      }
-    }
-    const corrRows = await reqResult(db.transaction("corrections", "readonly").objectStore("corrections").getAll());
-    const anonCorr = corrRows.filter((r) => (r.owner_user_id ?? null) === null);
-    if (anonCorr.length) {
-      const t = db.transaction("corrections", "readwrite");
-      const st = t.objectStore("corrections");
-      for (const r of anonCorr) st.put({ ...r, owner_user_id: owner });
-      await txDone(t);
-    }
-    return { keys: [...keys], glossaries };
-  }
-
   async function clearAll() {
     const db = await open();
     const t = db.transaction(DATA_STORES, "readwrite");
@@ -878,7 +868,7 @@
     await txDone(t);
   }
 
-  // 历史记录补标题：当前上下文可见记录缺 title 时回填
+  // 历史记录补标题
   async function backfillTitle(videoKey, title) {
     if (!title) return;
     for (const store of Object.values(STORES)) {
@@ -889,6 +879,316 @@
       t.objectStore(store).put({ ...rec, title, updatedAt: Date.now() });
       await txDone(t);
     }
+  }
+
+  // ---------- 课程归属与听课（ADR 0016：听课是课程级的） ----------
+  async function getCourse(courseKey) {
+    const db = await open();
+    return (await reqResult(db.transaction("courses", "readonly").objectStore("courses").get(courseKey))) || null;
+  }
+
+  async function getEpisode(videoKey) {
+    const db = await open();
+    return (await reqResult(db.transaction("episodes", "readonly").objectStore("episodes").get(videoKey))) || null;
+  }
+
+  // 保存课程 / 目录 / 集归属；study=true 时把整门课记为已听课（studiedAt 保留首次时间）
+  async function saveCourse({ course, episodes = [], study = false } = {}) {
+    if (!course?.courseKey) return;
+    const db = await open();
+    const existing = {};
+    for (const ep of episodes) {
+      if (!ep?.videoKey) continue;
+      const row = await reqResult(db.transaction("episodes", "readonly").objectStore("episodes").get(ep.videoKey));
+      if (row) existing[ep.videoKey] = row;
+    }
+    const prevCourse =
+      (await reqResult(db.transaction("courses", "readonly").objectStore("courses").get(course.courseKey))) || null;
+    const now = Date.now();
+    const studiedAt = prevCourse?.studiedAt || (study ? now : null);
+    const t = db.transaction(["courses", "episodes"], "readwrite");
+    t.objectStore("courses").put({
+      platform: "bilibili",
+      seriesId: null,
+      title: null,
+      author: null,
+      cover: null,
+      ...course,
+      courseKey: course.courseKey,
+      studiedAt,
+      updatedAt: now,
+    });
+    const st = t.objectStore("episodes");
+    for (const ep of episodes) {
+      if (!ep?.videoKey) continue;
+      const prev = existing[ep.videoKey] || {};
+      st.put({ ...prev, ...ep, courseKey: course.courseKey });
+    }
+    await txDone(t);
+  }
+
+  // 这一集能否直接学习：所属课程已听课，或本集已有学习内容
+  async function getEpisodeStatus(videoKey) {
+    const [sub, doc, ana, corr, ep] = await Promise.all([
+      getSubtitle(videoKey),
+      getDocument(videoKey),
+      getAnalysis(videoKey),
+      listCorrections(videoKey),
+      getEpisode(videoKey),
+    ]);
+    const course = ep?.courseKey ? await getCourse(ep.courseKey) : null;
+    const hasContent = !!(doc || ana || sub?.source === "user_upload" || corr.length);
+    const studiedAt = course?.studiedAt || null;
+    return { studiedAt, hasContent, confirmed: !!studiedAt || hasContent };
+  }
+
+  // 管理页一次拿全：课程、目录/归属、内容、同步状态、纠错计数
+  async function listLibrary() {
+    const db = await open();
+    const courses = await reqResult(db.transaction("courses", "readonly").objectStore("courses").getAll());
+    const episodes = await reqResult(db.transaction("episodes", "readonly").objectStore("episodes").getAll());
+    const videos = await listLatest();
+    const syncRows = await reqResult(db.transaction("sync_state", "readonly").objectStore("sync_state").getAll());
+    const corrRows = await reqResult(db.transaction("corrections", "readonly").objectStore("corrections").getAll());
+    const syncStates = {};
+    for (const r of syncRows) syncStates[r.rawKey] = r;
+    const corrections = {};
+    for (const r of corrRows) corrections[r.videoKey] = (corrections[r.videoKey] || 0) + 1;
+    return { courses, episodes, videos, syncStates, corrections };
+  }
+
+  async function preReadVideoKeys(db, videoKeys) {
+    const contentIds = [];
+    const corrIds = [];
+    for (const vk of videoKeys) {
+      for (const [store] of CONTENT_ENTRIES) {
+        const ks = await reqResult(
+          db.transaction(store, "readonly").objectStore(store).index("videoKey").getAllKeys(IDBKeyRange.only(vk)),
+        );
+        for (const id of ks) contentIds.push([store, id]);
+      }
+      const cs = await reqResult(
+        db
+          .transaction("corrections", "readonly")
+          .objectStore("corrections")
+          .index("videoKey")
+          .getAllKeys(IDBKeyRange.only(vk)),
+      );
+      for (const id of cs) corrIds.push(id);
+    }
+    return { contentIds, corrIds };
+  }
+
+  async function deleteVideos(videoKeys) {
+    const keys = [...new Set((videoKeys || []).filter(isValidVideoKey))];
+    if (!keys.length) return 0;
+    const db = await open();
+    const { contentIds, corrIds } = await preReadVideoKeys(db, keys);
+    const t = db.transaction(DATA_STORES, "readwrite");
+    for (const [store, id] of contentIds) t.objectStore(store).delete(id);
+    for (const id of corrIds) t.objectStore("corrections").delete(id);
+    for (const vk of keys) {
+      t.objectStore("previous").delete(vk);
+      t.objectStore("progress").delete(vk);
+      for (const type of SYNC_TYPES) t.objectStore("sync_state").delete(`${vk}:${type}`);
+    }
+    await txDone(t);
+    return keys.length;
+  }
+
+  async function deleteCourse(courseKey) {
+    if (!courseKey) return 0;
+    const db = await open();
+    const eps = await reqResult(
+      db
+        .transaction("episodes", "readonly")
+        .objectStore("episodes")
+        .index("courseKey")
+        .getAll(IDBKeyRange.only(courseKey)),
+    );
+    const videoKeys = [...new Set(eps.map((e) => e.videoKey).filter(isValidVideoKey))];
+    const { contentIds, corrIds } = await preReadVideoKeys(db, videoKeys);
+    const epKeys = await reqResult(
+      db
+        .transaction("episodes", "readonly")
+        .objectStore("episodes")
+        .index("courseKey")
+        .getAllKeys(IDBKeyRange.only(courseKey)),
+    );
+    const t = db.transaction(DATA_STORES, "readwrite");
+    for (const [store, id] of contentIds) t.objectStore(store).delete(id);
+    for (const id of corrIds) t.objectStore("corrections").delete(id);
+    for (const vk of videoKeys) {
+      t.objectStore("previous").delete(vk);
+      t.objectStore("progress").delete(vk);
+      for (const type of SYNC_TYPES) t.objectStore("sync_state").delete(`${vk}:${type}`);
+    }
+    for (const k of epKeys) t.objectStore("episodes").delete(k);
+    t.objectStore("courses").delete(courseKey);
+    t.objectStore("glossaries").delete(courseKey);
+    await txDone(t);
+    return videoKeys.length;
+  }
+
+  // 换账号：上次同步的账号不是当前登录账号时清空 sync_state（避免拿旧账号基准判断新账号云端）
+  async function noteSyncOwner(owner) {
+    if (!owner) return { cleared: false };
+    const db = await open();
+    const meta = await readMeta(db);
+    const prev = meta.synced_owner ?? null;
+    const t = db.transaction(["sync_state", "meta"], "readwrite");
+    const cleared = prev != null && prev !== owner;
+    if (cleared) t.objectStore("sync_state").clear();
+    t.objectStore("meta").put({ key: "synced_owner", value: owner });
+    await txDone(t);
+    return { cleared };
+  }
+
+  // ---------- 备份 / 导入（ADR 0016） ----------
+  async function dumpBackup() {
+    const db = await open();
+    const out = {};
+    for (const name of DATA_STORES) {
+      out[name] = await reqResult(db.transaction(name, "readonly").objectStore(name).getAll());
+    }
+    return out;
+  }
+
+  function prepareBackupRows(data, keepSync) {
+    const out = {};
+    for (const name of DATA_STORES) out[name] = [];
+    for (const [store] of CONTENT_ENTRIES) {
+      for (const row of data[store] || []) {
+        if (!row || row.isLatest === 0) continue;
+        const vk = row.videoKey || row.entityKey;
+        if (!isValidVideoKey(vk)) continue;
+        out[store].push({
+          ...omit(row, ["id", "owner_user_id", "entityKey"]),
+          videoKey: vk,
+          entityKey: vk,
+          isLatest: 1,
+        });
+      }
+    }
+    for (const row of data.corrections || []) {
+      if (!row?.videoKey) continue;
+      out.corrections.push(omit(row, ["id", "owner_user_id"]));
+    }
+    for (const row of data.glossaries || []) {
+      const raw = row?.rawCourseKey || row?.courseKey;
+      if (!raw) continue;
+      out.glossaries.push({ courseKey: raw, entries: row.entries || [], updatedAt: row.updatedAt || 0 });
+    }
+    for (const row of data.progress || []) {
+      const raw = row?.rawVideoKey || row?.videoKey;
+      if (!raw) continue;
+      out.progress.push({ videoKey: raw, paragraph_id: row.paragraph_id, offset_ratio: row.offset_ratio, at: row.at });
+    }
+    for (const row of data.previous || []) {
+      const raw = row?.rawVideoKey || row?.videoKey;
+      if (!raw) continue;
+      out.previous.push({ ...omit(row, ["rawVideoKey", "owner_user_id"]), videoKey: raw });
+    }
+    if (keepSync) {
+      for (const row of data.sync_state || []) {
+        const raw = row?.rawKey || row?.key;
+        if (!raw) continue;
+        out.sync_state.push({
+          ...omit(row, ["owner_user_id"]),
+          key: raw,
+          rawKey: raw,
+          videoKey: row.videoKey || raw.slice(0, raw.lastIndexOf(":")),
+        });
+      }
+    }
+    for (const row of data.courses || []) {
+      if (row?.courseKey) out.courses.push(row);
+    }
+    for (const row of data.episodes || []) {
+      if (row?.videoKey) out.episodes.push(row);
+    }
+    return out;
+  }
+
+  function correctionLogicalKey(r) {
+    return [
+      r.videoKey,
+      r.segmentId || "",
+      r.originalText || "",
+      r.correctedText || "",
+      r.status || "",
+      r.origin || "",
+    ].join("|");
+  }
+
+  async function applyBackup(data, { mode = "merge", sourceOwner = null } = {}) {
+    const db = await open();
+    const owner = await currentOwner();
+    const keepSync = sourceOwner != null && owner != null && sourceOwner === owner;
+    const prep = prepareBackupRows(data || {}, keepSync);
+
+    if (mode === "replace") {
+      const t = db.transaction([...DATA_STORES, "meta"], "readwrite");
+      for (const name of DATA_STORES) {
+        const st = t.objectStore(name);
+        st.clear();
+        for (const row of prep[name]) st.put(row);
+      }
+      t.objectStore("meta").put({ key: "synced_owner", value: owner });
+      await txDone(t);
+      return { imported: Object.values(prep).reduce((n, rows) => n + rows.length, 0), keepSync };
+    }
+
+    // 合并：本机已有的逻辑键不动，缺的补入
+    const existing = {};
+    for (const name of DATA_STORES) existing[name] = new Set();
+    {
+      for (const [store] of CONTENT_ENTRIES) {
+        const rows = await reqResult(db.transaction(store, "readonly").objectStore(store).getAll());
+        for (const r of rows) if (r.isLatest === 1) existing[store].add(r.videoKey || r.entityKey);
+      }
+      for (const r of await reqResult(db.transaction("glossaries", "readonly").objectStore("glossaries").getAll()))
+        existing.glossaries.add(r.courseKey);
+      for (const r of await reqResult(db.transaction("progress", "readonly").objectStore("progress").getAll()))
+        existing.progress.add(r.videoKey);
+      for (const r of await reqResult(db.transaction("previous", "readonly").objectStore("previous").getAll()))
+        existing.previous.add(r.videoKey || r.rawVideoKey);
+      for (const r of await reqResult(db.transaction("sync_state", "readonly").objectStore("sync_state").getAll()))
+        existing.sync_state.add(r.rawKey || r.key);
+      for (const r of await reqResult(db.transaction("courses", "readonly").objectStore("courses").getAll()))
+        existing.courses.add(r.courseKey);
+      for (const r of await reqResult(db.transaction("episodes", "readonly").objectStore("episodes").getAll()))
+        existing.episodes.add(r.videoKey);
+      for (const r of await reqResult(db.transaction("corrections", "readonly").objectStore("corrections").getAll()))
+        existing.corrections.add(correctionLogicalKey(r));
+    }
+    const adds = {};
+    for (const name of DATA_STORES) adds[name] = [];
+    const take = (store, row, logicalKey) => {
+      if (existing[store].has(logicalKey)) return;
+      existing[store].add(logicalKey);
+      adds[store].push(row);
+    };
+    for (const [store] of CONTENT_ENTRIES) for (const row of prep[store]) take(store, row, row.videoKey);
+    for (const row of prep.corrections) take("corrections", row, correctionLogicalKey(row));
+    for (const row of prep.glossaries) take("glossaries", row, row.courseKey);
+    for (const row of prep.progress) take("progress", row, row.videoKey);
+    for (const row of prep.previous) take("previous", row, row.videoKey);
+    for (const row of prep.sync_state) take("sync_state", row, row.rawKey);
+    for (const row of prep.courses) take("courses", row, row.courseKey);
+    for (const row of prep.episodes) take("episodes", row, row.videoKey);
+
+    const t = db.transaction(DATA_STORES, "readwrite");
+    let imported = 0;
+    for (const name of DATA_STORES) {
+      const st = t.objectStore(name);
+      for (const row of adds[name]) {
+        st.put(row);
+        imported++;
+      }
+    }
+    await txDone(t);
+    return { imported, keepSync };
   }
 
   // ---------- 老库（bilibili.com 页面 origin）一次性迁移 ----------
@@ -905,9 +1205,11 @@
     await txDone(t);
   }
 
-  // 整批导入并写迁移标记（同一事务，要么全成要么全不成）
+  // 老库按槽位存的行折叠成单库后整批导入，并写迁移标记（同一事务）
   async function importLegacy(dump, origin) {
     const db = await open();
+    const owner = await currentOwner();
+    const collapsed = collapseLegacy(dump || {}, owner);
     const t = db.transaction([...DATA_STORES, "meta"], "readwrite");
     const meta = t.objectStore("meta");
     let imported = 0;
@@ -919,11 +1221,9 @@
         return;
       }
       for (const name of DATA_STORES) {
-        const rows = dump?.[name];
-        if (!Array.isArray(rows)) continue;
         const st = t.objectStore(name);
-        for (const r of rows) {
-          st.put(r);
+        for (const row of collapsed[name]) {
+          st.put(row);
           imported++;
         }
       }
@@ -934,7 +1234,6 @@
   }
 
   const api = {
-    currentOwner,
     saveSubtitle,
     getSubtitle,
     saveDocument,
@@ -961,8 +1260,6 @@
     clearCorrections,
     listLatest,
     listContentTitles,
-    listAnonymous,
-    mergeAnonymous,
     clearAll,
     backfillTitle,
     getProgress,
@@ -972,6 +1269,14 @@
     getVideoSyncStates,
     setSyncState,
     markDocumentStale: (videoKey) => markStaleStores(videoKey, [STORES.video_documents]),
+    saveCourse,
+    getEpisodeStatus,
+    listLibrary,
+    deleteVideos,
+    deleteCourse,
+    noteSyncOwner,
+    dumpBackup,
+    applyBackup,
     isLegacyMigrated,
     markLegacyMigrated,
     importLegacy,

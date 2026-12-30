@@ -66,6 +66,15 @@
     return cloudHash === localHash ? "confirm" : "conflict";
   }
 
+  // 按资料同步状态：conflict / failed / pending / synced（内容脚本与管理页共用）
+  function deriveItemStatus(localHash, state = {}) {
+    if (state.status === "conflict") return "conflict";
+    const changed = !state.base_hash || state.base_hash !== localHash;
+    if (!changed) return "synced";
+    if (state.status === "failed" && state.error) return "failed";
+    return "pending";
+  }
+
   window.kebanSync = {
     TYPES,
     TYPE_LABELS,
@@ -75,5 +84,6 @@
     cloudPayload,
     normalizeOutline,
     decide,
+    deriveItemStatus,
   };
 })();

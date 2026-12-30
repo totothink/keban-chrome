@@ -15,7 +15,6 @@
   const CHUNK_ROWS = 200;
 
   const METHODS = [
-    "currentOwner",
     "saveSubtitle",
     "getSubtitle",
     "saveDocument",
@@ -42,8 +41,6 @@
     "clearCorrections",
     "listLatest",
     "listContentTitles",
-    "listAnonymous",
-    "mergeAnonymous",
     "clearAll",
     "backfillTitle",
     "getProgress",
@@ -53,6 +50,9 @@
     "getVideoSyncStates",
     "setSyncState",
     "markDocumentStale",
+    "saveCourse",
+    "getEpisodeStatus",
+    "noteSyncOwner",
   ];
   const NOTIFY_ALWAYS = new Set([
     "updateDocumentMeta",
@@ -122,7 +122,7 @@
       await cleanupLegacy();
       return;
     }
-    const dump = await readLegacyDump().catch(() => null);
+    const dump = await readLegacyDump();
     if (!dump) {
       await call("markLegacyMigrated", [location.origin]);
       return;

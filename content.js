@@ -1,5 +1,10 @@
 // 课伴 content script：页面识别、字幕获取、播放状态、内容管线（UI 在 side panel）
 (() => {
+  // 防止 background 自动注入与 manifest 注入重复执行（同一扩展 isolated world 共享 window）
+  if (window.__kebanContentScriptLoaded) return;
+  window.__kebanContentScriptLoaded = true;
+  // 每次页面加载 / 重新注入都不同：侧边栏据此发现页面已刷新，重新拉取字幕与内容
+  const PAGE_TOKEN = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   let subsCache = null; // 当前视频字幕缓存（内部生成复用）
 
   // 云端纲要内容统一为顶层 OutlineStructured；读取兼容旧的 { nodes: ... } 包装
@@ -500,6 +505,49 @@
     return info.seriesId || info.bvid;
   }
 
+  function courseBundle(info, study = false) {
+    const courseKey = courseKeyOf(info);
+    const course = {
+      courseKey,
+      platform: info.platform || "bilibili",
+      seriesId: info.seriesId || null,
+      title: info.courseTitle || info.title || null,
+      author: info.author || null,
+      cover: info.cover || null,
+    };
+    const catalog =
+      Array.isArray(info.episodes) && info.episodes.length
+        ? info.episodes
+        : [
+            {
+              bvid: info.bvid,
+              cid: String(info.cid),
+              title: info.part || info.title || "",
+              page: info.page || 1,
+              order: info.sortOrder ?? 0,
+            },
+          ];
+    const episodes = catalog.map((e, i) => ({
+      videoKey: `${e.bvid}:${e.cid}`,
+      courseKey,
+      bvid: e.bvid,
+      cid: String(e.cid),
+      title: e.title || null,
+      page: e.page ?? null,
+      order: e.order ?? i,
+    }));
+    return { course, episodes, study: !!study };
+  }
+
+  async function saveCourseMetaFor(info, { study = false } = {}) {
+    if (!info?.ok || !window.kebanDB?.saveCourse) return;
+    try {
+      await window.kebanDB.saveCourse(courseBundle(info, study));
+    } catch {
+      /* 课程归属元数据失败不影响主流程 */
+    }
+  }
+
   function newGlossaryId() {
     return "g_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7);
   }
@@ -656,6 +704,7 @@
       },
       corrections: applied.records.map((r) => ({ ...r, createdAt: now })),
     });
+    await saveCourseMetaFor(info);
     const mergedGlossary = mergeProposedGlossary(glossaryEntries, meta.discipline_context || [], {
       bvid: info.bvid,
       cid: info.cid,
@@ -706,6 +755,7 @@
         },
       },
     });
+    await saveCourseMetaFor(info);
     return { ok: true, nodes, hasPrevious: !!(await window.kebanDB.getPrevious(key)) };
   }
 
@@ -1103,13 +1153,181 @@
     return { ok: true, unresolved: list };
   }
 
+  // ---------- 视频画面字幕叠加层（ADR 0017）：上一句 / 当前句 / 下一句 ----------
+  const VIDEO_SUBS_KEY = "keban_video_subs";
+  let overlayOn = true;
+  let overlayItems = [];
+  let overlayKey = null;
+  let overlayHost = null;
+  let overlayEls = null;
+  let overlayTimer = null;
+
+  // 只看真正的视频路由（路径 + 分 P / 课堂 ep），B 站改 tracking 参数（replaceState）不算换集
+  function overlayRouteSig() {
+    const q = new URLSearchParams(location.search);
+    return `${location.pathname}|${q.get("p") || ""}|${q.get("ep") || q.get("ep_id") || ""}`;
+  }
+  let overlayRoute = overlayRouteSig();
+
+  function pickOverlayVideo() {
+    const vids = [...document.querySelectorAll("video")];
+    let best = null;
+    let bestArea = 0;
+    for (const v of vids) {
+      const r = v.getBoundingClientRect();
+      const area = r.width * r.height;
+      if (area > bestArea) {
+        best = v;
+        bestArea = area;
+      }
+    }
+    return best;
+  }
+
+  function setOverlayText(node, text) {
+    if (node.textContent !== text) node.textContent = text;
+  }
+
+  function ensureOverlayHost() {
+    if (overlayHost) return;
+    overlayHost = document.createElement("div");
+    overlayHost.id = "keban-video-subs";
+    const shadow = overlayHost.attachShadow({ mode: "open" });
+    shadow.innerHTML = `
+      <style>
+        :host { position: fixed; z-index: 2147483000; pointer-events: none; display: none; }
+        .wrap { position: absolute; left: 0; right: 0; bottom: 52px; display: flex; flex-direction: column; align-items: center; gap: 3px; text-align: center; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+        .line { max-width: 88%; min-height: 1.45em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: rgba(255, 255, 255, 0.62); font-size: 13px; line-height: 1.45; font-weight: 400; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85); }
+        .line:empty { visibility: hidden; }
+        .cur { max-width: 88%; min-height: 1.45em; color: #fff; font-size: 16px; line-height: 1.45; font-weight: 600; background: rgba(0, 0, 0, 0.34); padding: 2px 12px; border-radius: 6px; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9), 0 0 6px rgba(0, 0, 0, 0.6); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+        .cur:empty { visibility: hidden; }
+      </style>
+      <div class="wrap">
+        <div class="line" id="prev"></div>
+        <div class="cur" id="cur"></div>
+        <div class="line" id="next"></div>
+      </div>`;
+    overlayEls = {
+      prev: shadow.getElementById("prev"),
+      cur: shadow.getElementById("cur"),
+      next: shadow.getElementById("next"),
+    };
+  }
+
+  function hideOverlay() {
+    if (overlayHost) overlayHost.style.display = "none";
+  }
+
+  function scheduleOverlayTick() {
+    if (overlayTimer) return;
+    overlayTimer = setTimeout(() => {
+      overlayTimer = null;
+      overlayTick();
+    }, 60);
+  }
+
+  function overlayTick() {
+    if (!overlayOn || !overlayItems.length) {
+      hideOverlay();
+      return;
+    }
+    const route = overlayRouteSig();
+    if (route !== overlayRoute) {
+      overlayRoute = route;
+      overlayItems = [];
+      hideOverlay();
+      return;
+    }
+    const video = pickOverlayVideo();
+    if (!video) {
+      hideOverlay();
+      scheduleOverlayTick();
+      return;
+    }
+    const rect = video.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) {
+      hideOverlay();
+      scheduleOverlayTick();
+      return;
+    }
+    const t = video.currentTime;
+    const items = overlayItems;
+    let idx = -1;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].t <= t) idx = i;
+      else break;
+    }
+    // 片头（还没到第一句）不显示任何字幕，包括下一句预览
+    if (idx < 0) {
+      hideOverlay();
+      scheduleOverlayTick();
+      return;
+    }
+    const cur = items[idx];
+    const next = idx + 1 < items.length ? items[idx + 1] : null;
+    const prev = idx > 0 ? items[idx - 1] : null;
+    // 当前句与时间绑定：有 end 用 end，没 end 用下一句开始时间；空档（超过结束 0.4s）不显示
+    const curEnd = cur.end != null ? cur.end : next ? next.t : null;
+    if (curEnd != null && t > curEnd + 0.4) {
+      hideOverlay();
+      scheduleOverlayTick();
+      return;
+    }
+    ensureOverlayHost();
+    const fullscreenEl = document.fullscreenElement;
+    const parent = fullscreenEl && fullscreenEl.contains(video) ? fullscreenEl : document.documentElement;
+    if (overlayHost.parentElement !== parent) parent.appendChild(overlayHost);
+    overlayHost.style.display = "block";
+    overlayHost.style.left = `${rect.left}px`;
+    overlayHost.style.top = `${rect.top}px`;
+    overlayHost.style.width = `${rect.width}px`;
+    overlayHost.style.height = `${rect.height}px`;
+    setOverlayText(overlayEls.prev, prev ? prev.text : "");
+    setOverlayText(overlayEls.cur, cur.text);
+    setOverlayText(overlayEls.next, next ? next.text : "");
+    scheduleOverlayTick();
+  }
+
+  function updateOverlayLoop() {
+    if (overlayOn && overlayItems.length) scheduleOverlayTick();
+    else hideOverlay();
+  }
+
+  function setOverlayItems(items, key) {
+    overlayItems = Array.isArray(items)
+      ? items
+          .filter((i) => i && typeof i.text === "string" && Number.isFinite(Number(i.t)))
+          .map((i) => {
+            const t = Number(i.t);
+            const end = i.end != null && Number.isFinite(Number(i.end)) && Number(i.end) > t ? Number(i.end) : null;
+            return { t, text: i.text, end };
+          })
+      : [];
+    overlayKey = key || null;
+    overlayRoute = overlayRouteSig();
+    updateOverlayLoop();
+  }
+
+  chrome.storage.local
+    .get(VIDEO_SUBS_KEY)
+    .then((cfg) => {
+      overlayOn = cfg.keban_video_subs !== false;
+      updateOverlayLoop();
+    })
+    .catch(() => {});
+
   // ---------- 消息处理（仅处理 background 定向转发的消息，含 _fromBg 标记） ----------
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || !msg._fromBg) return;
     (async () => {
       switch (msg?.type) {
-        case "GET_PAGE_INFO":
-          return sendResponse(await getPageInfo());
+        case "KEBAN_PING":
+          return sendResponse({ ok: true });
+        case "GET_PAGE_INFO": {
+          const info = await getPageInfo();
+          if (info?.ok) info.pageToken = PAGE_TOKEN;
+          return sendResponse(info);
+        }
         case "GET_LOCAL_CONTENTS": {
           if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
           const videos = await window.kebanDB.listLatest();
@@ -1120,23 +1338,44 @@
           if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
           return sendResponse({ ok: true, ...(await computeSyncStatus()) });
         }
-        case "GET_ANON_CONTENT": {
+        case "GET_STUDY_STATE": {
           if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
-          const list = await window.kebanDB.listAnonymous();
-          return sendResponse({ ok: true, count: list.length, keys: list.map((x) => x.videoKey) });
-        }
-        case "MERGE_ANON_CONTENT": {
-          if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
-          const owner = await window.kebanDB.currentOwner();
-          if (!owner) return sendResponse({ ok: false, error: "请先登录" });
-          const merged = await window.kebanDB.mergeAnonymous(owner);
-          if (merged.keys.length) {
-            const { [DIRTY_KEY]: dirty = [] } = await chrome.storage.local.get(DIRTY_KEY);
-            await chrome.storage.local.set({ [DIRTY_KEY]: Array.from(new Set([...dirty, ...merged.keys])) });
-            for (const g of merged.glossaries) await pushGlossary(g.courseKey, g.entries);
-            scheduleAutoSync(300);
+          const info = await getPageInfo();
+          if (!info.ok) return sendResponse(info);
+          if (pendingStudySave) await pendingStudySave.catch(() => {});
+          const key = videoKey(info);
+          const st = await window.kebanDB.getEpisodeStatus(key);
+          if (st.confirmed) {
+            await saveCourseMetaFor(info);
+            return sendResponse({ ok: true, confirmed: true, key });
           }
-          return sendResponse({ ok: true, count: merged.keys.length });
+          // 未确认：已登录且自动同步开启时只探私人云端；有内容视为已确认（ADR 0016）
+          if (window.kebanCloud && (await autoSyncEnabled())) {
+            const { keban_token } = await chrome.storage.local.get("keban_token");
+            if (keban_token) {
+              const priv = await window.kebanCloud.cloudApi("GET", `/keban/videos/${info.bvid}/${info.cid}`, null, true);
+              const contents = priv?.ok && priv.status === 200 ? priv.data?.contents : null;
+              const hasAny =
+                contents && ITEM_TYPES.some((t) => contents[t] && window.kebanSync.cloudPayload(t, contents[t].content));
+              if (hasAny) {
+                await saveCourseMetaFor(info, { study: true });
+                return sendResponse({ ok: true, confirmed: true, key, fromPrivateCloud: true });
+              }
+            }
+          }
+          return sendResponse({ ok: true, confirmed: false, key });
+        }
+        case "CONFIRM_STUDY": {
+          if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
+          const info = await getPageInfo();
+          if (!info.ok) return sendResponse(info);
+          await saveCourseMetaFor(info, { study: true });
+          return sendResponse({ ok: true });
+        }
+        case "STUDY_FROM_ACTION": {
+          if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
+          await studyFromAction();
+          return sendResponse({ ok: true });
         }
         case "CLEAR_LOCAL_CONTENT": {
           if (!window.kebanDB) return sendResponse({ ok: false, error: "本地数据库不可用" });
@@ -1174,9 +1413,11 @@
           if (!info.ok) return sendResponse(info);
           try {
             const key = videoKey(info);
+            if (overlayKey !== key) setOverlayItems([], key);
             const local = window.kebanDB && (await window.kebanDB.getSubtitle(key));
             if (local && local.items.length) {
               subsCache = local.items;
+              setOverlayItems(local.items, key);
               if (window.kebanDB) await window.kebanDB.backfillTitle(key, info.part);
               return sendResponse({
                 ok: true,
@@ -1196,6 +1437,7 @@
               const items = (sub?.content && sub.content.items) || [];
               if (items.length) {
                 subsCache = items;
+                setOverlayItems(items, key);
                 if (window.kebanDB) {
                   await window.kebanDB.saveSubtitle(key, sub.content.source || "platform_ai", items, !!cloud.fromPublic, info.part, !cloud.fromPublic, {
                     qualityStatus: "ready",
@@ -1203,6 +1445,7 @@
                     version: sub.version,
                   });
                   if (!cloud.fromPublic) await confirmCloudItem(key, "subtitle", sub.version, sub.content);
+                  await saveCourseMetaFor(info);
                 }
                 return sendResponse({
                   ok: true,
@@ -1219,6 +1462,7 @@
             const r = await getSubtitles(info);
             if (r.ok && r.subtitles.length) {
               subsCache = r.subtitles;
+              setOverlayItems(r.subtitles, key);
               const suspects = window.kebanPipeline.detectMissingIntervals(r.subtitles);
               const qualityStatus = suspects.length ? "suspect" : "ready";
               if (window.kebanDB) {
@@ -1227,8 +1471,10 @@
                   suspects,
                 });
               }
+              await saveCourseMetaFor(info);
               return sendResponse({ ...r, qualityStatus, suspects });
             }
+            setOverlayItems([], key);
             return sendResponse(r);
           } catch (e) {
             return sendResponse({ ok: false, error: "字幕获取异常: " + e.message });
@@ -1282,6 +1528,7 @@
                   { version: d.version },
                 );
                 if (!cloud.fromPublic) await confirmCloudItem(key, "document", d.version, d.content);
+                await saveCourseMetaFor(info);
               }
               return sendResponse({
                 ok: true,
@@ -1323,6 +1570,7 @@
               if (window.kebanDB) {
                 await window.kebanDB.saveAnalysis(key, nodes, !!cloud.fromPublic, info.part, !cloud.fromPublic, null, o.version);
                 if (!cloud.fromPublic) await confirmCloudItem(key, "outline", o.version, o.content);
+                await saveCourseMetaFor(info);
               }
               return sendResponse({ ok: true, nodes, fromPublic: !!cloud.fromPublic, manuallyEdited: false, hasPrevious: false });
             }
@@ -1578,8 +1826,10 @@
                 await window.kebanDB.updateDocumentMeta(key, meta);
               }
               await window.kebanDB.markDocumentStale(key);
+              await saveCourseMetaFor(info, { study: true });
             }
             subsCache = items;
+            setOverlayItems(items, key);
             return sendResponse({ ok: true, subtitles: items, source: "user_upload", qualityStatus: "ready", suspects: [] });
           } catch (e) {
             return sendResponse({ ok: false, error: "字幕上传失败: " + e.message });
@@ -1597,7 +1847,7 @@
   const DIRTY_KEY = "keban_dirty"; // 待检查同步的 videoKey 队列（待同步项由基准哈希判断）
   const SYNCED_USERS_KEY = "keban_synced_users"; // 已完成首次全量补传的账号
   const SYNCED_USER_KEY = "keban_synced_user"; // 旧版单账号标记（兼容迁移）
-  const ITEM_TYPES = ["subtitle", "document", "outline"];
+  const ITEM_TYPES = window.kebanSync.TYPES;
   let autoSyncRunning = false;
   let autoSyncTimer = null;
 
@@ -1717,6 +1967,7 @@
           { qualityStatus: "ready", suspects: [], version: cloud.version },
         );
         subsCache = cloud.payload.items;
+        setOverlayItems(cloud.payload.items, key);
       } else if (type === "document") {
         await window.kebanDB.saveDocument(
           key,
@@ -1732,6 +1983,7 @@
       }
       await markItemSynced(key, type, { baseVersion: cloud.version, hash: cloud.hash });
     }
+    await saveCourseMetaFor(info);
     return { ok: true, applied: targets };
   }
 
@@ -1890,11 +2142,7 @@
   }
 
   function deriveItemStatus(localHash, state) {
-    if (state.status === "conflict") return "conflict";
-    const changed = !state.base_hash || state.base_hash !== localHash;
-    if (!changed) return "synced";
-    if (state.status === "failed" && state.error) return "failed";
-    return "pending";
+    return window.kebanSync.deriveItemStatus(localHash, state);
   }
 
   async function computeSyncStatus() {
@@ -2067,11 +2315,12 @@
     ]);
     if (cfg[AUTO_SYNC_KEY] === false || !cfg.keban_token || !window.kebanDB) return;
     const uid = cfg.keban_user?.id || cfg.keban_user?.email || "unknown";
+    const guard = await window.kebanDB.noteSyncOwner(uid);
     const synced = Array.isArray(cfg[SYNCED_USERS_KEY]) ? [...cfg[SYNCED_USERS_KEY]] : [];
     const legacySynced =
       !!cfg[SYNCED_USER_KEY] && cfg[SYNCED_USER_KEY] === (cfg.keban_user?.email || cfg.keban_user?.id);
-    if (synced.includes(uid)) return;
-    if (legacySynced) {
+    if (synced.includes(uid) && !guard?.cleared) return;
+    if (legacySynced && !guard?.cleared) {
       await chrome.storage.local.set({ [SYNCED_USERS_KEY]: [...synced, uid] });
       await chrome.storage.local.remove(SYNCED_USER_KEY);
       return;
@@ -2082,11 +2331,36 @@
       const { [DIRTY_KEY]: dirty = [] } = await chrome.storage.local.get(DIRTY_KEY);
       await chrome.storage.local.set({ [DIRTY_KEY]: Array.from(new Set([...dirty, ...keys])) });
     }
-    await chrome.storage.local.set({ [SYNCED_USERS_KEY]: [...synced, uid] });
+    if (!synced.includes(uid)) await chrome.storage.local.set({ [SYNCED_USERS_KEY]: [...synced, uid] });
     if (keys.length) scheduleAutoSync(500);
   }
 
+  // ---------- 听课确认（ADR 0016）：点工具栏图标 = 打开侧边栏并确认听课（不注入页面 DOM） ----------
+  let pendingStudySave = null;
+
+  // background 在 action 图标点击时发来：记录整门课已听课，并通知已打开的侧边栏刷新
+  async function studyFromAction() {
+    pendingStudySave = (async () => {
+      try {
+        const info = await getPageInfo();
+        if (info?.ok) await saveCourseMetaFor(info, { study: true });
+      } catch {
+        /* 非视频页 / 识别失败：不记听课 */
+      }
+      chrome.runtime.sendMessage({ type: "KEBAN_REFRESH_PANEL" }).catch(() => {});
+    })();
+    await pendingStudySave;
+  }
+
   window.addEventListener("keban:saved", (e) => {
+    if (overlayKey && e.detail === overlayKey && window.kebanDB) {
+      window.kebanDB
+        .getSubtitle(e.detail)
+        .then((rec) => {
+          if (overlayKey === e.detail) setOverlayItems(rec?.items || [], e.detail);
+        })
+        .catch(() => {});
+    }
     chrome.storage.local.get("keban_token").then(({ keban_token }) => {
       if (!keban_token) return;
       addDirty(e.detail).then(() => scheduleAutoSync());
@@ -2103,6 +2377,10 @@
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
+    if (changes[VIDEO_SUBS_KEY]) {
+      overlayOn = changes[VIDEO_SUBS_KEY].newValue !== false;
+      updateOverlayLoop();
+    }
     if (changes.keban_token) subsCache = null;
     if (changes.keban_token || changes[AUTO_SYNC_KEY]) ensureInitialSync().then(() => scheduleAutoSync(500));
   });

@@ -1,11 +1,13 @@
-// 课伴 side panel：默认 C 场景模式（跟读/总览），可切 A 布局（字幕/文稿/纲要 tab）
+// 课伴 side panel：两个学习场景（听课 = 文稿 + 字幕流；预复习 = 只要纲要）+ 视频字幕叠加层开关
 (() => {
   let subs = [];
   let activeIdx = -1;
-  let layout = "C"; // C 场景模式 | A tab 布局（storage 持久化）
-  let cMode = "follow"; // C：跟读 | 总览
-  let aTab = "sub"; // A：字幕 | 文稿 | 纲要
+  let scene = "listen"; // 学习场景：listen 听课（文稿 + 字幕流）| review 预复习（只有纲要）（storage 持久化）
+  let videoSubsOn = true; // 视频画面字幕叠加层开关（场景无关，storage 持久化）
+  let subsNeedLogin = false; // 本集字幕需登录 B 站才能拉取（用于开关置灰提示）
+  let hasApiKey = true; // 是否已配置 LLM API Key（未配置时「菜单」与小标提示）
   let lastKey = null;
+  let lastPageToken = null; // content script 每次页面加载/重新注入的标识，变了说明页面刷新过
   let lastInfo = null;
   let docSegments = null;
   let outlineNodes = null;
@@ -43,7 +45,6 @@
   let interactedSinceRefresh = false;
   let ignoreScrollUntil = 0;
   let explicitLogout = false;
-  let mergeResolve = null;
   let syncStatusTimer = null;
   let syncState = { keys: [], titles: {}, videos: {}, pendingKeys: [], failedKeys: [], conflictKeys: [], hasTab: false };
 
@@ -60,6 +61,7 @@
   let anonIdPromise = null;
   let readChunk = null; // { key, bvid, cid, seconds, fromPublic }
   let pageReady = false;
+  let needsStudy = false; // 当前这一集未确认听课：侧边栏只显示空态，不拉字幕/云端/公开库
   let subsFromCloud = false;
 
   function getAnonId() {
@@ -112,7 +114,7 @@
 
   // ---------- 阅读进度（读到哪一段）+ episode_finish ----------
   function isDocViewActive() {
-    return !!docSegments && ((layout === "C" && cMode === "follow") || (layout === "A" && aTab === "doc"));
+    return !!docSegments && scene === "listen";
   }
 
   function currentDocParagraph() {
@@ -401,6 +403,44 @@
     if (show) badge.textContent = status === "conflict" ? "有冲突" : "未同步";
   }
 
+  function openSettingsPage() {
+    if (chrome.runtime.openOptionsPage) chrome.runtime.openOptionsPage();
+    else chrome.tabs.create({ url: chrome.runtime.getURL("options.html") });
+  }
+
+  function openMenu() {
+    showMenuList();
+    el("accountCard").style.display = "block";
+    el("menuBtn").classList.add("open");
+  }
+
+  function closeMenu() {
+    el("accountCard").style.display = "none";
+    el("menuBtn").classList.remove("open");
+  }
+
+  function showMenuList() {
+    el("menuList").style.display = "block";
+    el("accountView").style.display = "none";
+  }
+
+  function showAccountView() {
+    el("menuList").style.display = "none";
+    el("accountView").style.display = "block";
+    el("accountViewTitle").textContent = account.user ? "账户" : "登录";
+  }
+
+  function updateMenuIndicators() {
+    const dot = el("menuDot");
+    const badge = el("menuSettingsBadge");
+    if (dot) dot.style.display = hasApiKey ? "none" : "block";
+    if (badge) badge.style.display = hasApiKey ? "none" : "inline-block";
+  }
+
+  function noApiKeyHintHtml() {
+    return hasApiKey ? "" : `<div class="key-hint"><button class="link-btn" data-open-settings type="button">未配置 API Key，点此去设置</button></div>`;
+  }
+
   function updateAutoSyncNote() {
     const note = el("autoSyncNote");
     if (!note) return;
@@ -506,28 +546,42 @@
     flushEvents();
   }
 
+  // 发给 tab 的 content script；未注入时请 background 自动注入后重试一次
+  async function sendToTab(tabId, msg, { tryInject = true } = {}) {
+    try {
+      return await chrome.tabs.sendMessage(tabId, { ...msg, _fromBg: true });
+    } catch {
+      if (!tryInject) return null;
+      const ensured = await chrome.runtime
+        .sendMessage({ type: "KEBAN_ENSURE_CONTENT_SCRIPT", tabId })
+        .catch(() => null);
+      if (ensured?.ok) {
+        try {
+          return await chrome.tabs.sendMessage(tabId, { ...msg, _fromBg: true });
+        } catch {
+          /* ignore */
+        }
+      }
+      return null;
+    }
+  }
+
   // 定向发送到当前 tab 的 content script（不走广播，避免多标签页干扰）
   async function send(msg) {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id) return { ok: false, error: "没有活动的标签页" };
-    try {
-      return await chrome.tabs.sendMessage(tab.id, { ...msg, _fromBg: true });
-    } catch {
-      return { ok: false, error: "内容脚本未注入，请刷新 B 站页面" };
-    }
+    const r = await sendToTab(tab.id, msg, { tryInject: (tab.url || "").includes("bilibili.com") });
+    return r ?? { ok: false, error: "内容脚本未注入，请刷新 B 站页面" };
   }
 
-  // 本地数据存在 B 站页面 origin 的 IndexedDB 里，需经任意一个 B 站标签页的 content script 读取
+  // 本地数据存在扩展 origin 的 IndexedDB 里，经任意一个 B 站标签页的 content script 读取
   async function sendToBilibiliTab(msg) {
     const tabs = (await chrome.tabs.query({})).filter((t) => t.id && (t.url || "").includes("bilibili.com"));
     if (!tabs.length) return { ok: false, error: "请先打开任意 B 站页面后重试" };
     tabs.sort((a, b) => Number(b.active) - Number(a.active));
     for (const tab of tabs) {
-      try {
-        return await chrome.tabs.sendMessage(tab.id, { ...msg, _fromBg: true });
-      } catch {
-        /* 该标签页未注入内容脚本，尝试下一个 */
-      }
+      const r = await sendToTab(tab.id, msg);
+      if (r) return r;
     }
     return { ok: false, error: "内容脚本未注入，请刷新已打开的 B 站页面后重试" };
   }
@@ -553,13 +607,43 @@
     renderSyncBar();
     if (info?.ok) {
       lastInfo = info;
+      if (info.pageToken) lastPageToken = info.pageToken;
       el("reloadPage").style.display = "none";
       el("video").textContent = `${info.part} · ${info.title}`;
       el("status").textContent = "已识别";
       el("status").title = "";
+      const study = await send({ type: "GET_STUDY_STATE", bvid: info.bvid, cid: info.cid });
+      if (study?.ok && !study.confirmed) {
+        needsStudy = true;
+        pageReady = false;
+        subs = [];
+        subsNeedLogin = false;
+        docSegments = null;
+        outlineNodes = null;
+        corrections = [];
+        unresolved = [];
+        qualityStatus = "ready";
+        suspects = [];
+        docStale = false;
+        docStaleIgnored = false;
+        outlineStale = false;
+        docUnconfirmed = false;
+        docManuallyEdited = false;
+        outlineManuallyEdited = false;
+        outlineEditing = false;
+        outlineDraft = null;
+        el("status").textContent = "未开始听课";
+        el("status").title = "";
+        render();
+        updateSyncBadge();
+        scheduleSyncStatusRefresh();
+        return;
+      }
+      needsStudy = false;
       const r = await send({ type: "GET_SUBTITLES", bvid: info.bvid, cid: info.cid });
       if (r?.ok && r.subtitles?.length) {
         subs = r.subtitles;
+        subsNeedLogin = false;
         fromPublic.subtitle = !!r.fromPublic;
         subsFromCloud = !!r.fromCloud;
         qualityStatus = r.qualityStatus || "ready";
@@ -567,12 +651,14 @@
         el("status").textContent = r.fromCloud ? "字幕就绪（云端）" : "字幕就绪";
       } else if (r?.ok) {
         subs = [];
+        subsNeedLogin = !!r.needLogin;
         fromPublic.subtitle = false;
         qualityStatus = "ready";
         suspects = [];
         el("status").textContent = r.needLogin ? "字幕需登录" : "无字幕";
       } else {
         subs = [];
+        subsNeedLogin = false;
         fromPublic.subtitle = false;
         qualityStatus = "ready";
         suspects = [];
@@ -626,11 +712,13 @@
       flushEvents();
       pendingRestoreProgress = await fetchProgressWithDownlink(info);
     } else {
+      needsStudy = false;
       el("status").textContent = info?.error || "未识别";
       el("status").title = info?.error || "";
       el("video").textContent = "未识别视频";
       el("reloadPage").style.display = "";
       subs = [];
+      subsNeedLogin = false;
       docSegments = null;
       outlineNodes = null;
       docStale = false;
@@ -772,13 +860,8 @@
     </div>`;
   }
 
+  // 仅在 docSegments 存在时调用（无文稿的生成引导在 render() 的听课分支）
   function docSegmentsHtml() {
-    if (!docSegments)
-      return `
-      <div class="gen-area">
-        <div class="empty">该视频尚未生成精读文稿</div>
-        <button class="btn" id="genContent" data-gen="all" type="button">生成精读文稿与核心纲要</button>
-      </div>`;
     return `
       <div class="card-meta">AI 整理 · 点击「观看」定位 · 「展开」看全文${fromPublic.document ? " · 来源：公开版" : ""}${docStale && !docStaleIgnored ? ' <span class="stale-mark">待更新</span>' : ""}${docUnconfirmed ? ' <span class="stale-mark">基于未确认字幕</span>' : ""}${docManuallyEdited ? ' <span class="stale-mark">已手动修改</span>' : ""}
         <button class="btn" id="regenContent" data-gen="doc" type="button">重新生成文稿</button>
@@ -1086,6 +1169,7 @@
       <div class="gen-area">
         <div class="empty">该视频尚未生成核心纲要</div>
         <button class="btn" id="genContent" data-gen="${docSegments ? "outline" : "all"}" type="button">${docSegments ? "生成核心纲要" : "生成精读文稿与核心纲要"}</button>
+        ${noApiKeyHintHtml()}
       </div>`;
     if (outlineEditing && outlineDraft) {
       return `
@@ -1115,40 +1199,57 @@
   }
 
   // ---------- 渲染 ----------
+  function updateSceneBar() {
+    document.querySelectorAll("#sceneSeg .tab").forEach((t) => t.classList.toggle("active", t.dataset.scene === scene));
+    const btn = el("videoSubToggle");
+    const label = el("videoSubLabel");
+    if (!btn || !label) return;
+    const available = subs.length > 0;
+    btn.classList.toggle("disabled", !available);
+    btn.classList.toggle("on", available && videoSubsOn);
+    if (!available) {
+      label.textContent = "视频字幕 · 无字幕";
+      btn.title = subsNeedLogin
+        ? "本集字幕需登录 B 站后获取，或在听课里上传 SRT/VTT"
+        : "本集暂无字幕，可在听课里上传 SRT/VTT 后使用";
+    } else {
+      label.textContent = videoSubsOn ? "视频字幕 · 开" : "视频字幕 · 关";
+      btn.title = "控制叠加在视频画面上的字幕层";
+    }
+  }
+
   function render() {
     const body = el("body");
     const selBar = el("docSelBar");
     if (selBar) selBar.style.display = "none";
-    el("modeBar").style.display = layout === "C" ? "flex" : "none";
-    el("tabBar").style.display = layout === "A" ? "flex" : "none";
-    el("layoutSwitch").textContent = layout === "C" ? "⇄ 内容" : "⇄ 学习";
-    if (layout === "C") {
-      if (cMode === "follow") {
-        body.innerHTML = `
+    if (needsStudy) {
+      el("sceneBar").style.display = "none";
+      body.innerHTML = `
+        <div class="card">
+          <div class="card-head">开始听课</div>
+          <div class="card-body">这门课还没开始听课。点工具栏「课伴」图标，或点下方按钮开始；开始后课伴会获取这一集的字幕并记入本机课程内容，同一门课的其他分集以后打开也会直接加载。<br />已登录且自动同步开启时，云端已有这一集的内容会自动载入。</div>
+          <div class="gen-area"><button class="acc-submit" id="startStudy" type="button">开始听课</button></div>
+        </div>`;
+      return;
+    }
+    el("sceneBar").style.display = "flex";
+    updateSceneBar();
+    if (scene === "review") {
+      body.innerHTML = `<div class="card"><div class="card-head">核心纲要</div>${outlineHtml()}</div>`;
+    } else {
+      body.innerHTML = `
           <div class="card" id="docCard">${
             docSegments
               ? `<div class="card-head">精读文稿</div>${docSegmentsHtml()}`
               : `
             <div class="card-head">精读文稿 <button class="btn" id="genContent" type="button">生成</button></div>
             <div class="card-meta">由 AI 从字幕整理 · 点击「观看」定位</div>
-            <div class="card-body">点击「生成」整理当前视频的授课实录，并同时生成核心纲要。</div>`
+            <div class="card-body">点击「生成」整理当前视频的授课实录，并同时生成核心纲要。</div>
+            ${noApiKeyHintHtml()}`
           }
           </div>
           <div id="subs">${subsHtml()}</div>`;
-      } else {
-        body.innerHTML = `<div class="card"><div class="card-head">核心纲要</div>${outlineHtml()}</div>`;
-      }
-    } else {
-      const contents = {
-        sub: subsHtml(),
-        doc: `<div class="card"><div class="card-head">精读文稿</div>${docSegmentsHtml()}</div>`,
-        outline: `<div class="card"><div class="card-head">核心纲要</div>${outlineHtml()}</div>`,
-      };
-      body.innerHTML = contents[aTab];
     }
-    // tab 激活态
-    document.querySelectorAll("#tabBar .tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === aTab));
-    document.querySelectorAll("#modeBar .tab").forEach((t) => t.classList.toggle("active", t.dataset.mode === cMode));
     fitExpandButtons();
     applyPendingProgress();
   }
@@ -1256,12 +1357,11 @@
       if (!r?.ok) throw new Error(r?.error || "请求失败");
       if (r.status !== 200) throw new Error(r.data?.message || r.data?.detail || "失败");
       await saveAccount(r);
-      el("accountCard").style.display = "none";
+      closeMenu();
       el("accHint").textContent = "";
       el("accPassword").value = "";
       el("accCode").value = "";
       renderAccount();
-      await maybeAskMerge();
       await refresh();
     } catch (e) {
       el("accHint").textContent = e.message;
@@ -1272,8 +1372,9 @@
   }
 
   function renderAccount() {
-    const btn = el("accountBtn");
-    btn.textContent = account.user ? "账户" : "登录";
+    updateMenuIndicators();
+    el("menuAccountLabel").textContent = account.user ? "账户" : "登录";
+    el("menuAccountSub").textContent = account.user ? account.user.email || "" : "";
     el("accLoginForm").style.display = account.user ? "none" : "block";
     el("accPanel").style.display = account.user ? "block" : "none";
     el("accUserEmail").textContent = account.user ? account.user.email || "" : "";
@@ -1289,34 +1390,6 @@
     refreshSyncStatus();
   }
 
-  function askMerge(count) {
-    return new Promise((resolve) => {
-      mergeResolve = resolve;
-      el("mergeCount").textContent = String(count);
-      el("mergeMask").style.display = "flex";
-    });
-  }
-
-  async function maybeAskMerge() {
-    if (!account.user) return;
-    const { keban_anon_prompt_done } = await chrome.storage.local.get("keban_anon_prompt_done");
-    if (keban_anon_prompt_done) return;
-    const r = await sendToBilibiliTab({ type: "GET_ANON_CONTENT" });
-    if (!r?.ok || !r.count) return;
-    const choice = await askMerge(r.count);
-    if (choice === "decline") {
-      await chrome.storage.local.set({ keban_anon_prompt_done: true });
-      return;
-    }
-    const m = await sendToBilibiliTab({ type: "MERGE_ANON_CONTENT" });
-    if (m?.ok) {
-      await chrome.storage.local.set({ keban_anon_prompt_done: true });
-      el("status").textContent = `已并入 ${m.count} 集，正在同步…`;
-    } else {
-      el("status").textContent = (m && m.error) || "并入失败";
-    }
-  }
-
   function pendingSyncKeys() {
     if (!syncState.hasTab) return [];
     return Array.from(new Set([...syncState.pendingKeys, ...syncState.failedKeys, ...syncState.conflictKeys]));
@@ -1329,7 +1402,7 @@
     if (!pending.length) return logoutAndClear();
     el("logoutTitle").textContent = `还有 ${pending.length} 集未同步`;
     el("logoutText").textContent =
-      "退出登录默认会清掉本机的课程内容，只保留 API Key 等设置。\n\n选择「传完再退」会先上传未同步内容；选择「仍然退出、保留本机内容」会保留本机数据，换账号登录后不会看到或上传这些内容。";
+      "退出登录默认会清掉本机的课程内容，只保留 API Key 等设置。\n\n选择「传完再退」会先上传未同步内容；选择「仍然退出、保留本机内容」会保留本机数据，以后登录任意账号，这些内容会归到该账号名下。";
     el("logoutMask").style.display = "flex";
   }
 
@@ -1355,7 +1428,7 @@
     await chrome.storage.local.remove(["keban_token", "keban_user", "keban_auth_expired"]);
     account.user = null;
     authExpired = false;
-    el("accountCard").style.display = "none";
+    closeMenu();
     lastInfo = null;
     renderAccount();
     await refresh();
@@ -1380,7 +1453,7 @@
     if (!r?.ok) await chrome.storage.local.set({ keban_clear_pending: true });
     account.user = null;
     authExpired = false;
-    el("accountCard").style.display = "none";
+    closeMenu();
     lastInfo = null;
     subs = [];
     docSegments = null;
@@ -1956,6 +2029,41 @@
   // 委托挂 document：头部登录按钮等元素在 #body 内容容器之外
   document.addEventListener("click", (e) => {
     interactedSinceRefresh = true;
+    if (e.target.closest("#startStudy")) {
+      el("status").textContent = "正在开始听课…";
+      (async () => {
+        const r = await send({ type: "CONFIRM_STUDY" });
+        if (!r?.ok) {
+          el("status").textContent = r?.error || "开始听课失败";
+          return;
+        }
+        needsStudy = false;
+        await refresh();
+      })();
+      return;
+    }
+    if (e.target.closest("#menuAccount")) {
+      showAccountView();
+      return;
+    }
+    if (e.target.closest("#accountBack")) {
+      showMenuList();
+      return;
+    }
+    if (e.target.closest("#menuLibrary")) {
+      closeMenu();
+      chrome.tabs.create({ url: chrome.runtime.getURL("library.html") });
+      return;
+    }
+    if (e.target.closest("#menuSettings") || e.target.closest("[data-open-settings]")) {
+      closeMenu();
+      openSettingsPage();
+      return;
+    }
+    if (e.target.closest("#status") && el("status").textContent.includes("未配置 API Key")) {
+      openSettingsPage();
+      return;
+    }
     // 显性观看（不冒泡干扰文本选中）
     const tBtn = e.target.closest("[data-t]");
     if (tBtn) {
@@ -2121,14 +2229,10 @@
         if (tab?.id) chrome.tabs.reload(tab.id);
       });
     }
-    if (e.target.closest("#statusSettings")) {
-      if (chrome.runtime.openOptionsPage) chrome.runtime.openOptionsPage();
-      else chrome.tabs.create({ url: chrome.runtime.getURL("options.html") });
+    if (e.target.closest("#menuBtn")) {
+      if (el("accountCard").style.display === "none") openMenu();
+      else closeMenu();
       return;
-    }
-    if (e.target.closest("#accountBtn")) {
-      const card = el("accountCard");
-      card.style.display = card.style.display === "none" ? "block" : "none";
     }
     const accTab = e.target.closest("[data-acctab]");
     if (accTab) {
@@ -2154,20 +2258,6 @@
     if (e.target.closest("#logoutSync")) {
       el("logoutMask").style.display = "none";
       logoutAfterSync();
-      return;
-    }
-    if (e.target.closest("#mergeAccept")) {
-      el("mergeMask").style.display = "none";
-      const resolve = mergeResolve;
-      mergeResolve = null;
-      if (resolve) resolve("merge");
-      return;
-    }
-    if (e.target.closest("#mergeDecline")) {
-      el("mergeMask").style.display = "none";
-      const resolve = mergeResolve;
-      mergeResolve = null;
-      if (resolve) resolve("decline");
       return;
     }
   });
@@ -2209,22 +2299,23 @@
     if (e.target === el("editMask")) closeEditModal();
   });
 
-  el("modeBar").addEventListener("click", (e) => {
-    const b = e.target.closest("[data-mode]");
-    if (!b) return;
-    cMode = b.dataset.mode;
+  el("sceneSeg").addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-scene]");
+    if (!b || b.dataset.scene === scene) return;
+    scene = b.dataset.scene;
+    await chrome.storage.local.set({ keban_scene: scene });
     render();
   });
-  el("tabBar").addEventListener("click", (e) => {
-    const b = e.target.closest("[data-tab]");
-    if (!b) return;
-    aTab = b.dataset.tab;
-    render();
-  });
-  el("layoutSwitch").addEventListener("click", async () => {
-    layout = layout === "C" ? "A" : "C";
-    await chrome.storage.local.set({ layout });
-    render();
+  el("videoSubToggle").addEventListener("click", async () => {
+    if (!subs.length) {
+      el("status").textContent = subsNeedLogin
+        ? "本集字幕需登录 B 站后获取，或在听课里上传 SRT/VTT"
+        : "本集暂无字幕，可在听课里上传 SRT/VTT 后使用";
+      return;
+    }
+    videoSubsOn = !videoSubsOn;
+    await chrome.storage.local.set({ keban_video_subs: videoSubsOn });
+    updateSceneBar();
   });
   el("autoSyncToggle").addEventListener("change", (e) => {
     chrome.storage.local.set({ keban_auto_sync: e.target.checked });
@@ -2265,6 +2356,12 @@
       pageReady = false;
       return;
     }
+    // 页面刷新（或内容脚本重新注入）后字幕/内容在页面侧的缓存已清空，必须重新 refresh 才能恢复叠加层
+    if (info.pageToken && info.pageToken !== lastPageToken) {
+      lastPageToken = info.pageToken;
+      refresh();
+      return;
+    }
     if (!pageReady && lastInfo && lastInfo.bvid === info.bvid && lastInfo.cid === info.cid) pageReady = true;
     const key = `${info.bvid}:${info.cid}`;
     if (key !== lastKey) {
@@ -2285,7 +2382,6 @@
       activeIdx = idx;
       const subsEl = el("subs");
       if (subsEl) subsEl.innerHTML = subsHtml();
-      if (layout === "A" && aTab === "sub") render();
     }
     updateDocHighlight(st.currentTime);
   }, 800);
@@ -2347,22 +2443,38 @@
     persistProgress(snapshotProgress());
   });
 
-  // 缺少 API Key 时在头部显示「去设置」入口
-  function syncStatusSettingsButton() {
-    const btn = el("statusSettings");
+  // 点击菜单面板外收起
+  document.addEventListener("click", (e) => {
+    const card = el("accountCard");
+    if (!card || card.style.display === "none") return;
+    if (e.target.closest("#accountCard") || e.target.closest("#menuBtn")) return;
+    closeMenu();
+  });
+
+  // 状态栏出现「未配置 API Key」时整行可点直接去设置
+  function syncStatusLinkState() {
     const statusEl = el("status");
-    if (!btn || !statusEl) return;
-    btn.style.display = statusEl.textContent.includes("未配置 API Key") ? "" : "none";
+    if (!statusEl) return;
+    statusEl.classList.toggle("status-link", statusEl.textContent.includes("未配置 API Key"));
   }
-  new MutationObserver(syncStatusSettingsButton).observe(el("status"), {
+  new MutationObserver(syncStatusLinkState).observe(el("status"), {
     childList: true,
     characterData: true,
     subtree: true,
   });
 
   // ---------- 初始化 ----------
+  // content script 记完听课（点工具栏图标触发）后通知刷新（面板已打开时）
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg?.type === "KEBAN_REFRESH_PANEL") refresh();
+  });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
+    if (changes.llmKey) {
+      hasApiKey = !!changes.llmKey.newValue;
+      updateMenuIndicators();
+      render();
+    }
     if (changes.keban_auto_sync) {
       el("autoSyncToggle").checked = changes.keban_auto_sync.newValue !== false;
       updateAutoSyncNote();
@@ -2389,11 +2501,12 @@
     refreshSyncStatus();
   });
   (async () => {
-    const saved = await chrome.storage.local.get(["layout"]);
-    if (saved.layout === "A") layout = "A";
+    const saved = await chrome.storage.local.get(["keban_scene", "keban_video_subs", "llmKey"]);
+    if (saved.keban_scene === "review") scene = "review";
+    if (saved.keban_video_subs === false) videoSubsOn = false;
+    hasApiKey = !!saved.llmKey;
     await initAccount();
     renderAccount();
-    if (account.user) await maybeAskMerge();
     refresh();
   })();
 })();

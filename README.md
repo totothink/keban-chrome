@@ -12,7 +12,7 @@ B 站高校公开课学习辅助：原始字幕 → **精读文稿**（整理后
 2. 解压到一个固定目录，得到 `keban-extension/` 文件夹（内含 `manifest.json`）
 3. Chrome 打开 `chrome://extensions`（Edge 打开 `edge://extensions`），开启右上角**开发者模式**
 4. 点击**加载已解压的扩展程序**，选择 `keban-extension/` 文件夹
-5. 工具栏固定「课伴」图标，打开任意 B 站视频页面，点击图标即可打开侧边栏；配置 API Key 或登录云端后使用
+5. 工具栏固定「课伴」图标，打开任意 B 站视频页面，点击工具栏图标即打开侧边栏并确认「听课」这门课（记课程级听课状态，不注入页面 DOM）。侧边栏分两个场景：【听课】看精读文稿 + 字幕流，【预复习】只看核心纲要；顶部「视频字幕」开关控制叠加在视频画面上的上一句 / 当前句 / 下一句字幕层（与场景无关，默认开，无字幕的集置灰）。侧边栏已开着切到另一门未听课的课时显示空态「开始听课」，点面板内按钮（或再点一次图标）即可；侧边栏右上「☰」菜单里有账户（登录/同步/退出）、本机内容（管理页：按课程查看 / 删除 / zip 备份 / 导入备份）和课伴设置（API Key / 模型；未配置时菜单按钮带橙点、生成区与状态栏可直达）
 
 更新：下载新版 zip 覆盖原文件夹内容 → 回到扩展页点课伴卡片上的**刷新**按钮 → 刷新 B 站页面。登录状态与本地数据保留。
 
@@ -65,8 +65,10 @@ LLM 调用为 BYOK（自带 Key，OpenAI 兼容接口），Key **仅保存在本
 ```
 extension/
   manifest.json      MV3 清单（content_scripts 加载顺序即依赖顺序）
-  db-core.js         IndexedDB 数据核心（扩展 origin，由 background 持有；ADR 0015）
-  db.js              content script 数据代理（经消息转发到 background）+ 老库迁移
+  db-core.js         IndexedDB 数据核心（扩展 origin，单库；ADR 0015/0016）
+  db.js              content script 数据代理（经消息转发到 background）+ 老库迁移（槽位折叠）
+  library.html/js    本机内容管理页（按课程查看 / 按集按课删除 / zip 备份 / 导入备份）
+  backup-zip.js      最小 zip 读写（store / deflate-raw，零依赖）
   llm.js             LLM 调用（OpenAI 兼容、BYOK）+ JSON 提取五级兜底
   prompts.js         提示词模板（修改提示词只动这里，勿改 pipeline.js）
   pipeline.js        内容管线（清洗 → 精读文稿 → 核心纲要，程序侧控制）
@@ -105,7 +107,7 @@ npm run pack       # 打包发布 zip 到 dist/（含 SHA256）
 
 ## 数据模型
 
-IndexedDB `keban` 库（扩展 origin，background 持有；当前态，不保留历史版本；`meta` store 记 `legacyMigrated` 迁移标记）：
+IndexedDB `keban` 库（扩展 origin，background 持有；单库、无账号槽位；当前态，不保留历史版本；`meta` store 记 `legacyMigrated` / `schemaVersion` / `synced_owner`）：
 
 | store             | 内容     | 结构                                                                                                                                                      |
 | ----------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -114,5 +116,7 @@ IndexedDB `keban` 库（扩展 origin，background 持有；当前态，不保�
 | `video_analysis`  | 核心纲要 | `{nodes:{one_sentence_summary,course_position,core_questions,argument_structure,key_concepts,key_judgments,misunderstanding_points,quality_report}, meta:{subtitle_revision,prompt_version,model,manually_edited}, status}` |
 | `corrections`     | 纠错账本 | `{videoKey, segmentId, before, after, originalText, correctedText, kind, origin, status(applied/confirmed/rejected), reason, time, createdAt}`                  |
 | `glossaries`      | 个人课程术语表 | `{courseKey, entries:[{id, term, aliases, explanation, evidence, source(course_public/model/user), status(suggested/confirmed/rejected)}], updatedAt}` |
+| `courses`         | 本地课程元数据 | `{courseKey(seriesId 或 bvid), platform, seriesId, title, author, cover, updatedAt}` |
+| `episodes`        | 课程目录与归属 | `{videoKey, courseKey, bvid, cid, title, page, order, studiedAt}`；索引 `courseKey` |
 
 字幕变更后当前文稿/纲要标记 `status=stale`；重新生成成功才整体替换当前内容。
