@@ -18,6 +18,7 @@ const files = [
   'sync.js',
   'bili.js',
   'db.js',
+  'db-core.js',
   'llm.js',
   'pipeline.js',
   'prompts.js',

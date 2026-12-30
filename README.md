@@ -65,7 +65,8 @@ LLM 调用为 BYOK（自带 Key，OpenAI 兼容接口），Key **仅保存在本
 ```
 extension/
   manifest.json      MV3 清单（content_scripts 加载顺序即依赖顺序）
-  db.js              IndexedDB 数据层（当前字幕/文稿/纲要 + correction 纠错账本）
+  db-core.js         IndexedDB 数据核心（扩展 origin，由 background 持有；ADR 0015）
+  db.js              content script 数据代理（经消息转发到 background）+ 老库迁移
   llm.js             LLM 调用（OpenAI 兼容、BYOK）+ JSON 提取五级兜底
   prompts.js         提示词模板（修改提示词只动这里，勿改 pipeline.js）
   pipeline.js        内容管线（清洗 → 精读文稿 → 核心纲要，程序侧控制）
@@ -73,7 +74,7 @@ extension/
   bili.js            B 站课程目录映射（单 BV 多 P / 合集单 P BV / 合集多 P BV）
   content.js         content script（页面识别、字幕获取、消息处理、自动同步）
   sidepanel.html/js  Side Panel UI（C 场景模式 / A 布局）
-  background.js      service worker 消息路由
+  background.js      service worker 消息路由 + 持有本地库（importScripts db-core.js）
   options.html/js    设置页（API Key / base URL / model）
   tests/             node:test 测试套件（stub 契约测试 + 真实 LLM 集成）
 ```
@@ -104,7 +105,7 @@ npm run pack       # 打包发布 zip 到 dist/（含 SHA256）
 
 ## 数据模型
 
-IndexedDB `keban` 库（当前态，不保留历史版本）：
+IndexedDB `keban` 库（扩展 origin，background 持有；当前态，不保留历史版本；`meta` store 记 `legacyMigrated` 迁移标记）：
 
 | store             | 内容     | 结构                                                                                                                                                      |
 | ----------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
