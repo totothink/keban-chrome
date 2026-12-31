@@ -2,8 +2,9 @@
 // ADR 0016：单库（无 owner 槽位）+ courses / episodes 课程归属 + 备份导入；content script 经 db.js 代理访问
 (() => {
   const DB_NAME = "keban";
-  const DB_VERSION = 2; // v2: 单库 schema + courses / episodes
-  const SCHEMA_VERSION = 3; // v3: 听课 studiedAt 提升到课程级
+  const DB_VERSION = 6; // v6: 字幕 item 持久 id（ADR 0021），无需新建 store
+  const SCHEMA_VERSION = 4; // v4: 字幕 item 持久 id；v3: 听课 studiedAt 提升到课程级
+  const FILLER_RE = /^(?:那么|当然|就是说|嗯|啊|呃|对吧|所以说|然后)+/;
   const STORES = {
     subtitles: "subtitles",
     video_documents: "video_documents",
@@ -24,6 +25,8 @@
     "sync_state",
     "courses",
     "episodes",
+    "notes",
+    "shots",
   ];
 
   async function currentOwner() {
@@ -73,6 +76,17 @@
           if (!d.objectStoreNames.contains("episodes")) {
             const st = d.createObjectStore("episodes", { keyPath: "videoKey" });
             st.createIndex("courseKey", "courseKey");
+          }
+          if (!d.objectStoreNames.contains("notes")) {
+            const st = d.createObjectStore("notes", { keyPath: "id", autoIncrement: true });
+            st.createIndex("videoKey", "videoKey");
+          }
+          if (!d.objectStoreNames.contains("shots")) {
+            const st = d.createObjectStore("shots", { keyPath: "id", autoIncrement: true });
+            st.createIndex("videoKey", "videoKey");
+          }
+          if (!d.objectStoreNames.contains("jobs")) {
+            d.createObjectStore("jobs", { keyPath: "videoKey" });
           }
           if (!d.objectStoreNames.contains("meta")) {
             d.createObjectStore("meta", { keyPath: "key" });
@@ -252,6 +266,12 @@
     for (const r of dump.episodes || []) {
       if (r?.videoKey) out.episodes.push(r);
     }
+    for (const r of dump.notes || []) {
+      if (r?.videoKey) out.notes.push(omit(r, ["id"]));
+    }
+    for (const r of dump.shots || []) {
+      if (r?.videoKey) out.shots.push(omit(r, ["id"]));
+    }
     return out;
   }
 
@@ -283,12 +303,11 @@
       await txDone(t2);
       return;
     }
-    if (meta.schemaVersion === 2) {
-      await migrateStudyToCourse(db);
-      const t = db.transaction("meta", "readwrite");
-      t.objectStore("meta").put({ key: "schemaVersion", value: SCHEMA_VERSION });
-      await txDone(t);
-    }
+    if (meta.schemaVersion === 2) await migrateStudyToCourse(db);
+    if (meta.schemaVersion < 4) await migrateSubtitleIds(db);
+    const t = db.transaction("meta", "readwrite");
+    t.objectStore("meta").put({ key: "schemaVersion", value: SCHEMA_VERSION });
+    await txDone(t);
   }
 
   // v2→v3：听课从分集级（episodes.studiedAt）升到课程级（courses.studiedAt）
@@ -370,6 +389,63 @@
     return getLatestRow(STORES.video_analysis, videoKey);
   }
 
+  function cleanSubtitleText(text) {
+    return String(text || "").replace(FILLER_RE, "");
+  }
+
+  function maxSubtitleId(items) {
+    let max = 0;
+    for (const x of items || []) {
+      const m = /^s(\d+)$/.exec((x && x.id) || "");
+      if (m) max = Math.max(max, Number(m[1]));
+    }
+    return max;
+  }
+
+  // 缺 id 的条目按 max+1 补齐；已有 id 保留（删行留下缺口也不复用）
+  function normalizeSubtitleItems(items) {
+    if (!Array.isArray(items)) return items;
+    let max = maxSubtitleId(items);
+    return items.map((x) => {
+      if (!x || x.id) return x;
+      max += 1;
+      return { ...x, id: "s" + String(max).padStart(4, "0") };
+    });
+  }
+
+  // 旧数据补 id：非空行按原顺序 s0001…，与旧文稿/纠错引用保持一致
+  function assignLegacySubtitleIds(items) {
+    if (!Array.isArray(items)) return items;
+    let n = maxSubtitleId(items);
+    const next = items.map((x) => (x ? { ...x } : x));
+    for (const x of next) {
+      if (x && !x.id && cleanSubtitleText(x.text)) {
+        n += 1;
+        x.id = "s" + String(n).padStart(4, "0");
+      }
+    }
+    for (const x of next) {
+      if (x && !x.id) {
+        n += 1;
+        x.id = "s" + String(n).padStart(4, "0");
+      }
+    }
+    return next;
+  }
+
+  async function migrateSubtitleIds(db) {
+    const t = db.transaction(STORES.subtitles, "readwrite");
+    const st = t.objectStore(STORES.subtitles);
+    const req = st.getAll();
+    req.onsuccess = () => {
+      for (const row of req.result || []) {
+        if (!Array.isArray(row.items) || row.items.every((x) => x && x.id)) continue;
+        st.put({ ...row, items: assignLegacySubtitleIds(row.items) });
+      }
+    };
+    await txDone(t);
+  }
+
   async function saveSubtitle(
     videoKey,
     source,
@@ -379,6 +455,7 @@
     fromCloud = false,
     extra = {},
   ) {
+    const nextItems = normalizeSubtitleItems(items);
     const db = await open();
     const t = db.transaction(STORES.subtitles, "readwrite");
     queueLatestPut(
@@ -387,7 +464,7 @@
       {
         version: extra.version || Date.now(),
         source,
-        items,
+        items: nextItems,
         fromPublic,
         title,
         fromCloud,
@@ -396,6 +473,7 @@
       videoKey,
     );
     await txDone(t);
+    return nextItems;
   }
 
   async function saveDocument(
@@ -502,6 +580,7 @@
   }
 
   async function saveUserEdit(videoKey, correction, superseded = [], subtitle) {
+    const items = normalizeSubtitleItems(subtitle.items);
     const curDoc = await getLatestRow(STORES.video_documents, videoKey);
     const db = await open();
     const names = ["corrections", STORES.subtitles, STORES.video_documents];
@@ -515,7 +594,7 @@
       {
         version: Date.now(),
         source: subtitle.source,
-        items: subtitle.items,
+        items,
         fromPublic: !!subtitle.fromPublic,
         title: subtitle.title || null,
         fromCloud: false,
@@ -524,6 +603,7 @@
     );
     if (curDoc) queueMarkStale(t.objectStore(STORES.video_documents), videoKey);
     await txDone(t);
+    return items;
   }
 
   async function getGlossary(courseKey) {
@@ -541,6 +621,7 @@
 
   // D8：文稿先落库，纲要另走 saveOutlineGeneration（两步各自落库）
   async function saveDocumentGeneration(videoKey, { subtitle, document, corrections = [] }) {
+    const items = normalizeSubtitleItems(subtitle.items);
     const outlineRow = await getLatestRow(STORES.video_analysis, videoKey);
     const db = await open();
     const names = [STORES.subtitles, STORES.video_documents, STORES.video_analysis, "corrections"];
@@ -552,7 +633,7 @@
       {
         version: subtitle.version || now,
         source: subtitle.source,
-        items: subtitle.items,
+        items,
         fromPublic: !!subtitle.fromPublic,
         title: subtitle.title || null,
         fromCloud: false,
@@ -736,7 +817,7 @@
         {
           version: Date.now(),
           source: subtitle.source,
-          items: subtitle.items,
+          items: normalizeSubtitleItems(subtitle.items),
           fromPublic: !!subtitle.fromPublic,
           title: subtitle.title || null,
           fromCloud: false,
@@ -762,6 +843,26 @@
       }
     };
     await txDone(t);
+  }
+
+  async function removeCorrectionsBySegment(videoKey, segmentId) {
+    if (!segmentId) return 0;
+    const db = await open();
+    const t = db.transaction("corrections", "readwrite");
+    const idx = t.objectStore("corrections").index("videoKey");
+    let removed = 0;
+    const req = idx.openCursor(IDBKeyRange.only(videoKey));
+    req.onsuccess = () => {
+      const cur = req.result;
+      if (!cur) return;
+      if (cur.value && cur.value.segmentId === segmentId) {
+        cur.delete();
+        removed += 1;
+      }
+      cur.continue();
+    };
+    await txDone(t);
+    return removed;
   }
 
   async function markStaleStores(videoKey, storeNames) {
@@ -957,9 +1058,134 @@
     return { courses, episodes, videos, syncStates, corrections };
   }
 
+  // ---------- 本集笔记（疑问 / 重点 / 想法，ADR 0018） ----------
+  const NOTE_KINDS = ["question", "keypoint", "thought"];
+
+  async function listNotes(videoKey) {
+    const db = await open();
+    const rows = await reqResult(
+      db.transaction("notes", "readonly").objectStore("notes").index("videoKey").getAll(IDBKeyRange.only(videoKey)),
+    );
+    return rows.sort((a, b) => (a.time || 0) - (b.time || 0) || (a.createdAt || 0) - (b.createdAt || 0));
+  }
+
+  async function saveNote(note) {
+    if (!note?.videoKey || !NOTE_KINDS.includes(note.kind)) return null;
+    const now = Date.now();
+    const row = {
+      videoKey: note.videoKey,
+      kind: note.kind,
+      quote: note.quote || "",
+      text: note.text || "",
+      paragraphId: note.paragraphId || null,
+      paragraphTitle: note.paragraphTitle || null,
+      quoteStart: Number.isInteger(note.quoteStart) ? note.quoteStart : null,
+      quoteEnd: Number.isInteger(note.quoteEnd) ? note.quoteEnd : null,
+      time: Number(note.time) || 0,
+      status: note.kind === "question" ? "open" : null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const db = await open();
+    const t = db.transaction("notes", "readwrite");
+    const req = t.objectStore("notes").add(row);
+    await txDone(t);
+    return { ...row, id: req.result };
+  }
+
+  async function updateNote(id, patch) {
+    const db = await open();
+    const t = db.transaction("notes", "readwrite");
+    const st = t.objectStore("notes");
+    const req = st.get(Number(id));
+    let next = null;
+    req.onsuccess = () => {
+      const cur = req.result;
+      if (!cur) return;
+      const allowed = {};
+      for (const k of ["text", "quote", "time", "status"]) if (patch && k in patch) allowed[k] = patch[k];
+      next = { ...cur, ...allowed, updatedAt: Date.now() };
+      st.put(next);
+    };
+    await txDone(t);
+    return next;
+  }
+
+  async function deleteNote(id) {
+    const db = await open();
+    const t = db.transaction("notes", "readwrite");
+    t.objectStore("notes").delete(Number(id));
+    await txDone(t);
+  }
+
+  // ---------- 后台生成任务（ADR 0020；瞬态状态，不入备份） ----------
+  async function getJob(videoKey) {
+    const db = await open();
+    return (await reqResult(db.transaction("jobs", "readonly").objectStore("jobs").get(videoKey))) || null;
+  }
+
+  async function listJobs() {
+    const db = await open();
+    return reqResult(db.transaction("jobs", "readonly").objectStore("jobs").getAll());
+  }
+
+  async function setJob(job) {
+    if (!job?.videoKey) return null;
+    const next = { ...job, updatedAt: Date.now() };
+    const db = await open();
+    const t = db.transaction("jobs", "readwrite");
+    t.objectStore("jobs").put(next);
+    await txDone(t);
+    return next;
+  }
+
+  async function deleteJob(videoKey) {
+    const db = await open();
+    const t = db.transaction("jobs", "readwrite");
+    t.objectStore("jobs").delete(videoKey);
+    await txDone(t);
+  }
+
+  // ---------- 本集画面（听课截屏，ADR 0019） ----------
+  async function listShots(videoKey) {
+    const db = await open();
+    const rows = await reqResult(
+      db.transaction("shots", "readonly").objectStore("shots").index("videoKey").getAll(IDBKeyRange.only(videoKey)),
+    );
+    return rows.sort((a, b) => (a.time || 0) - (b.time || 0) || (a.createdAt || 0) - (b.createdAt || 0));
+  }
+
+  async function saveShot(shot) {
+    if (!shot?.videoKey || !shot.image) return null;
+    const row = {
+      videoKey: shot.videoKey,
+      time: Number(shot.time) || 0,
+      paragraphId: shot.paragraphId || null,
+      paragraphTitle: shot.paragraphTitle || null,
+      image: shot.image,
+      width: Number(shot.width) || 0,
+      height: Number(shot.height) || 0,
+      createdAt: Date.now(),
+    };
+    const db = await open();
+    const t = db.transaction("shots", "readwrite");
+    const req = t.objectStore("shots").add(row);
+    await txDone(t);
+    return { ...row, id: req.result };
+  }
+
+  async function deleteShot(id) {
+    const db = await open();
+    const t = db.transaction("shots", "readwrite");
+    t.objectStore("shots").delete(Number(id));
+    await txDone(t);
+  }
+
   async function preReadVideoKeys(db, videoKeys) {
     const contentIds = [];
     const corrIds = [];
+    const noteIds = [];
+    const shotIds = [];
     for (const vk of videoKeys) {
       for (const [store] of CONTENT_ENTRIES) {
         const ks = await reqResult(
@@ -975,18 +1201,28 @@
           .getAllKeys(IDBKeyRange.only(vk)),
       );
       for (const id of cs) corrIds.push(id);
+      const ns = await reqResult(
+        db.transaction("notes", "readonly").objectStore("notes").index("videoKey").getAllKeys(IDBKeyRange.only(vk)),
+      );
+      for (const id of ns) noteIds.push(id);
+      const ss = await reqResult(
+        db.transaction("shots", "readonly").objectStore("shots").index("videoKey").getAllKeys(IDBKeyRange.only(vk)),
+      );
+      for (const id of ss) shotIds.push(id);
     }
-    return { contentIds, corrIds };
+    return { contentIds, corrIds, noteIds, shotIds };
   }
 
   async function deleteVideos(videoKeys) {
     const keys = [...new Set((videoKeys || []).filter(isValidVideoKey))];
     if (!keys.length) return 0;
     const db = await open();
-    const { contentIds, corrIds } = await preReadVideoKeys(db, keys);
+    const { contentIds, corrIds, noteIds, shotIds } = await preReadVideoKeys(db, keys);
     const t = db.transaction(DATA_STORES, "readwrite");
     for (const [store, id] of contentIds) t.objectStore(store).delete(id);
     for (const id of corrIds) t.objectStore("corrections").delete(id);
+    for (const id of noteIds) t.objectStore("notes").delete(id);
+    for (const id of shotIds) t.objectStore("shots").delete(id);
     for (const vk of keys) {
       t.objectStore("previous").delete(vk);
       t.objectStore("progress").delete(vk);
@@ -1007,7 +1243,7 @@
         .getAll(IDBKeyRange.only(courseKey)),
     );
     const videoKeys = [...new Set(eps.map((e) => e.videoKey).filter(isValidVideoKey))];
-    const { contentIds, corrIds } = await preReadVideoKeys(db, videoKeys);
+    const { contentIds, corrIds, noteIds, shotIds } = await preReadVideoKeys(db, videoKeys);
     const epKeys = await reqResult(
       db
         .transaction("episodes", "readonly")
@@ -1018,6 +1254,8 @@
     const t = db.transaction(DATA_STORES, "readwrite");
     for (const [store, id] of contentIds) t.objectStore(store).delete(id);
     for (const id of corrIds) t.objectStore("corrections").delete(id);
+    for (const id of noteIds) t.objectStore("notes").delete(id);
+    for (const id of shotIds) t.objectStore("shots").delete(id);
     for (const vk of videoKeys) {
       t.objectStore("previous").delete(vk);
       t.objectStore("progress").delete(vk);
@@ -1062,12 +1300,16 @@
         if (!row || row.isLatest === 0) continue;
         const vk = row.videoKey || row.entityKey;
         if (!isValidVideoKey(vk)) continue;
-        out[store].push({
+        const next = {
           ...omit(row, ["id", "owner_user_id", "entityKey"]),
           videoKey: vk,
           entityKey: vk,
           isLatest: 1,
-        });
+        };
+        if (store === STORES.subtitles && Array.isArray(next.items) && !next.items.every((x) => x && x.id)) {
+          next.items = assignLegacySubtitleIds(next.items);
+        }
+        out[store].push(next);
       }
     }
     for (const row of data.corrections || []) {
@@ -1107,7 +1349,32 @@
     for (const row of data.episodes || []) {
       if (row?.videoKey) out.episodes.push(row);
     }
+    for (const row of data.notes || []) {
+      if (!row?.videoKey) continue;
+      out.notes.push(omit(row, ["id", "owner_user_id"]));
+    }
+    for (const row of data.shots || []) {
+      if (!row?.videoKey || !row.image) continue;
+      out.shots.push(omit(row, ["id", "owner_user_id"]));
+    }
     return out;
+  }
+
+  function shotLogicalKey(s) {
+    return [s.videoKey, s.time || 0, s.createdAt || 0].join("|");
+  }
+
+  function noteLogicalKey(n) {
+    return [
+      n.videoKey,
+      n.kind || "",
+      n.paragraphId || "",
+      n.quote || "",
+      n.quoteStart ?? "",
+      n.quoteEnd ?? "",
+      n.text || "",
+      n.time || 0,
+    ].join("|");
   }
 
   function correctionLogicalKey(r) {
@@ -1161,6 +1428,10 @@
         existing.episodes.add(r.videoKey);
       for (const r of await reqResult(db.transaction("corrections", "readonly").objectStore("corrections").getAll()))
         existing.corrections.add(correctionLogicalKey(r));
+      for (const r of await reqResult(db.transaction("notes", "readonly").objectStore("notes").getAll()))
+        existing.notes.add(noteLogicalKey(r));
+      for (const r of await reqResult(db.transaction("shots", "readonly").objectStore("shots").getAll()))
+        existing.shots.add(shotLogicalKey(r));
     }
     const adds = {};
     for (const name of DATA_STORES) adds[name] = [];
@@ -1177,6 +1448,8 @@
     for (const row of prep.sync_state) take("sync_state", row, row.rawKey);
     for (const row of prep.courses) take("courses", row, row.courseKey);
     for (const row of prep.episodes) take("episodes", row, row.videoKey);
+    for (const row of prep.notes) take("notes", row, noteLogicalKey(row));
+    for (const row of prep.shots) take("shots", row, shotLogicalKey(row));
 
     const t = db.transaction(DATA_STORES, "readwrite");
     let imported = 0;
@@ -1223,7 +1496,14 @@
       for (const name of DATA_STORES) {
         const st = t.objectStore(name);
         for (const row of collapsed[name]) {
-          st.put(row);
+          if (name === STORES.subtitles && Array.isArray(row.items)) {
+            const items = row.items.every((x) => x && x.id)
+              ? row.items
+              : assignLegacySubtitleIds(row.items);
+            st.put({ ...row, items });
+          } else {
+            st.put(row);
+          }
           imported++;
         }
       }
@@ -1257,6 +1537,7 @@
     getCorrection,
     updateCorrection,
     rejectCorrection,
+    removeCorrectionsBySegment,
     clearCorrections,
     listLatest,
     listContentTitles,
@@ -1269,9 +1550,21 @@
     getVideoSyncStates,
     setSyncState,
     markDocumentStale: (videoKey) => markStaleStores(videoKey, [STORES.video_documents]),
+    markOutlineStale: (videoKey) => markStaleStores(videoKey, [STORES.video_analysis]),
     saveCourse,
     getEpisodeStatus,
     listLibrary,
+    listNotes,
+    saveNote,
+    updateNote,
+    deleteNote,
+    listShots,
+    saveShot,
+    deleteShot,
+    getJob,
+    listJobs,
+    setJob,
+    deleteJob,
     deleteVideos,
     deleteCourse,
     noteSyncOwner,

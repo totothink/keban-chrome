@@ -1,5 +1,11 @@
 // 课伴本机内容管理页（ADR 0016）：按课程查看 / 按集或按课删除 / zip 备份 / 导入备份 / 旧数据课程补全
 (() => {
+  window.addEventListener("unhandledrejection", (e) => {
+    if (/Extension context invalidated/i.test(String(e.reason?.message || e.reason || ""))) e.preventDefault();
+  });
+  window.addEventListener("error", (e) => {
+    if (/Extension context invalidated/i.test(String(e.message || ""))) e.preventDefault();
+  });
   const core = self.kebanDBCore;
   const sync = window.kebanSync;
   const $ = (id) => document.getElementById(id);
@@ -32,6 +38,8 @@
     "sync_state",
     "courses",
     "episodes",
+    "notes",
+    "shots",
   ];
   const SYNC_LABELS = { synced: "已同步", pending: "待同步", failed: "同步失败", conflict: "存在冲突" };
   const SYNC_CLASS = { synced: "ok", pending: "pending", failed: "bad", conflict: "bad" };

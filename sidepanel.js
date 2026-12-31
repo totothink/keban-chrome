@@ -25,6 +25,21 @@
   let outlineDraft = null;
   let editState = null;
   let docSel = null;
+  let correctionsOpen = false; // 纠错与存疑默认折叠
+  let outlineUnresolvedOpen = false; // 纲要待核实默认折叠
+  let notes = []; // 本集笔记（疑问 / 重点 / 想法，ADR 0018）
+  let noteEditingId = null;
+  let noteComposerId = null; // 划选后立即弹出的补文字输入框对应的笔记 id
+  let notePopupId = null; // 点击段落高亮/笔记菜单弹出的笔记操作浮层对应的 id
+  let notePopupEditing = false;
+  let shots = []; // 本集画面（听课截屏，ADR 0019）
+  let shotViewId = null;
+  let docFont = "normal"; // 文稿字号：small | normal | large
+  let followSuspended = false; // 用户手动滚动后暂停跟随，直到点「回到当前段落」或重新播放
+  let wasPlaying = false; // 上一次轮询的播放状态，用于检测 暂停→播放 时恢复跟随
+  let job = null; // 当前集的后台生成任务（ADR 0020）
+  let pendingGenDone = false; // 生成完成时正在打字编辑：延后到编辑结束再刷新
+  let pendingGenDoneText = "";
   let confirmAction = null;
   let docExpanded = {};
   let docActiveIdx = -1; // 播放时间命中的文稿段落索引（-1 表示不在任何段落内）
@@ -50,9 +65,149 @@
 
   const el = (id) => document.getElementById(id);
   const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
-  const cloudApi = (method, path, body, auth = true) =>
-    chrome.runtime.sendMessage({ type: "KEBAN_API", method, path, body, auth });
+  let contextInvalidated = false;
+  function isContextValid() {
+    try {
+      return !!chrome.runtime?.id;
+    } catch {
+      return false;
+    }
+  }
+  function markContextInvalidated() {
+    if (contextInvalidated) return;
+    contextInvalidated = true;
+    const statusEl = el("status");
+    if (statusEl) statusEl.textContent = "扩展已更新，请刷新 B 站页面并重新打开侧边栏";
+  }
+  window.addEventListener("unhandledrejection", (e) => {
+    if (/Extension context invalidated/i.test(String(e.reason?.message || e.reason || ""))) {
+      e.preventDefault();
+      markContextInvalidated();
+    }
+  });
+  window.addEventListener("error", (e) => {
+    if (/Extension context invalidated/i.test(String(e.message || ""))) {
+      e.preventDefault();
+      markContextInvalidated();
+    }
+  });
+  const cloudApi = async (method, path, body, auth = true) => {
+    try {
+      return await chrome.runtime.sendMessage({ type: "KEBAN_API", method, path, body, auth });
+    } catch (e) {
+      if (/Extension context invalidated/i.test(String(e?.message || e))) markContextInvalidated();
+      return { ok: false, error: e?.message || "云端请求失败" };
+    }
+  };
   const isOpenUnresolved = (u) => u.status !== "dismissed" && u.status !== "resolved";
+  const NOTE_KINDS = {
+    question: {
+      label: "疑问",
+      mark: "?",
+      placeholder: "写下你的疑问（可选）",
+      addLabel: "写下疑问",
+      editLabel: "修改疑问",
+    },
+    keypoint: {
+      label: "重点",
+      mark: "★",
+      placeholder: "为什么是重点？补充说明（可选）",
+      addLabel: "补充说明",
+      editLabel: "修改说明",
+    },
+    thought: {
+      label: "想法",
+      mark: "✎",
+      placeholder: "写下你的想法（可选）",
+      addLabel: "写下想法",
+      editLabel: "修改想法",
+    },
+  };
+  function noteLabel(kind) {
+    return NOTE_KINDS[kind]?.label || kind;
+  }
+  const PLAY_RATES = [1, 1.25, 1.5, 2];
+  const JOB_MODE_LABELS = { all: "精读文稿与核心纲要", document: "精读文稿", outline: "核心纲要" };
+  function formatRate(r) {
+    return { 1: "1.0x", 1.25: "1.25x", 1.5: "1.5x", 2: "2.0x" }[r] || `${r}x`;
+  }
+  function applyDocFont() {
+    document.body.classList.remove("doc-font-small", "doc-font-large");
+    if (docFont === "small") document.body.classList.add("doc-font-small");
+    if (docFont === "large") document.body.classList.add("doc-font-large");
+  }
+  function followAllowed() {
+    return !!playerState?.playing && !followSuspended;
+  }
+  function hideFollowBack() {
+    const b = el("followBack");
+    if (b) b.style.display = "none";
+  }
+  function showFollowBack() {
+    if (scene !== "listen" || needsStudy || !pageReady) return;
+    const b = el("followBack");
+    if (b) b.style.display = "block";
+  }
+  function resumeFollow() {
+    followSuspended = false;
+    hideFollowBack();
+  }
+  function scrollBodyToEl(node, { align = "top" } = {}) {
+    if (!node) return;
+    const bodyEl = el("body");
+    const br = bodyEl.getBoundingClientRect();
+    const er = node.getBoundingClientRect();
+    const margin = 8;
+    if (align === "top") {
+      // 文稿段落：让段落标题落在可视区顶部附近；已在顶部区域就不动，避免跳动
+      if (er.top >= br.top + margin && er.top <= br.top + br.height * 0.35) return;
+      const top = bodyEl.scrollTop + (er.top - br.top) - margin;
+      bodyEl.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+      return;
+    }
+    if (er.top >= br.top + margin && er.bottom <= br.bottom - margin) return;
+    const top = bodyEl.scrollTop + (er.top - br.top) - bodyEl.clientHeight / 2 + er.height / 2;
+    bodyEl.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+  }
+  // 长段落（高度超过一屏）按播放进度估算段内位置，让正在听的部分保持在可视区约 1/3 处
+  function followDocScroll(currentTime) {
+    if (scene !== "listen" || !followAllowed() || docActiveIdx < 0 || !docSegments) return;
+    const seg = docSegments[docActiveIdx];
+    const line = document.querySelector(`[data-doc-idx="${docActiveIdx}"]`);
+    if (!seg || !line) return;
+    const bodyEl = el("body");
+    const br = bodyEl.getBoundingClientRect();
+    const lr = line.getBoundingClientRect();
+    const viewH = bodyEl.clientHeight;
+    const margin = 8;
+    if (lr.height <= viewH * 0.9) {
+      if (lr.top >= br.top + margin && lr.top <= br.top + br.height * 0.35) return;
+      const top = bodyEl.scrollTop + (lr.top - br.top) - margin;
+      bodyEl.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+      return;
+    }
+    const span = Math.max(1, (seg.end || 0) - (seg.start || 0));
+    const frac = Math.min(1, Math.max(0, (currentTime - (seg.start || 0)) / span));
+    const lineTopAbs = bodyEl.scrollTop + (lr.top - br.top);
+    const target = lineTopAbs + frac * lr.height - viewH * 0.33;
+    const minTop = lineTopAbs - margin;
+    const maxTop = lineTopAbs + lr.height - viewH + margin;
+    const clamped = Math.min(Math.max(target, minTop), Math.max(minTop, maxTop));
+    if (Math.abs(clamped - bodyEl.scrollTop) < 12) return;
+    bodyEl.scrollTo({ top: Math.max(0, clamped), behavior: "smooth" });
+  }
+
+  function updatePlayBar() {
+    const bar = el("playBar");
+    if (!bar || bar.style.display === "none") return;
+    const st = playerState;
+    const toggle = el("playToggle");
+    if (toggle) toggle.textContent = st?.playing ? "⏸ 暂停" : "▶ 继续";
+    const rateBtn = el("playRate");
+    if (rateBtn) rateBtn.textContent = formatRate(st?.playbackRate || 1);
+    const timeEl = el("playTime");
+    if (timeEl) timeEl.textContent = st ? `${fmt(st.currentTime)} / ${fmt(st.duration || 0)}` : "--:-- / --:--";
+  }
 
   // ---------- 埋点：阅读时长 / 命中 / 时间戳点击 / 生成（免登录匿名上报，登录关联账号） ----------
   const EVENT_FLUSH_MS = 15000;
@@ -548,19 +703,19 @@
 
   // 发给 tab 的 content script；未注入时请 background 自动注入后重试一次
   async function sendToTab(tabId, msg, { tryInject = true } = {}) {
+    if (!isContextValid()) {
+      markContextInvalidated();
+      return null;
+    }
     try {
       return await chrome.tabs.sendMessage(tabId, { ...msg, _fromBg: true });
     } catch {
       if (!tryInject) return null;
-      const ensured = await chrome.runtime
-        .sendMessage({ type: "KEBAN_ENSURE_CONTENT_SCRIPT", tabId })
-        .catch(() => null);
-      if (ensured?.ok) {
-        try {
-          return await chrome.tabs.sendMessage(tabId, { ...msg, _fromBg: true });
-        } catch {
-          /* ignore */
-        }
+      try {
+        const ensured = await chrome.runtime.sendMessage({ type: "KEBAN_ENSURE_CONTENT_SCRIPT", tabId });
+        if (ensured?.ok) return await chrome.tabs.sendMessage(tabId, { ...msg, _fromBg: true });
+      } catch {
+        /* 扩展上下文失效或注入失败：忽略 */
       }
       return null;
     }
@@ -568,7 +723,13 @@
 
   // 定向发送到当前 tab 的 content script（不走广播，避免多标签页干扰）
   async function send(msg) {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    let tab;
+    try {
+      [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    } catch {
+      markContextInvalidated();
+      return { ok: false, error: "扩展已更新，请刷新 B 站页面并重新打开侧边栏" };
+    }
     if (!tab?.id) return { ok: false, error: "没有活动的标签页" };
     const r = await sendToTab(tab.id, msg, { tryInject: (tab.url || "").includes("bilibili.com") });
     return r ?? { ok: false, error: "内容脚本未注入，请刷新 B 站页面" };
@@ -588,6 +749,12 @@
 
   // ---------- 数据刷新 ----------
   async function refresh() {
+    hideNoteComposer();
+    hideNotePopup();
+    hideShotView();
+    followSuspended = false;
+    hideFollowBack();
+    wasPlaying = false;
     flushReadingChunk();
     persistProgress(snapshotProgress());
     const info = await send({ type: "GET_PAGE_INFO" });
@@ -618,6 +785,10 @@
         pageReady = false;
         subs = [];
         subsNeedLogin = false;
+        notes = [];
+        shots = [];
+        job = null;
+        noteEditingId = null;
         docSegments = null;
         outlineNodes = null;
         corrections = [];
@@ -682,6 +853,13 @@
       if (o?.hasPrevious) hasPrevious = true;
       outlineEditing = false;
       outlineDraft = null;
+      const nt = await send({ type: "GET_NOTES", bvid: info.bvid, cid: info.cid });
+      notes = nt?.ok && Array.isArray(nt.notes) ? nt.notes : [];
+      noteEditingId = null;
+      const sh = await send({ type: "GET_SHOTS", bvid: info.bvid, cid: info.cid });
+      shots = sh?.ok && Array.isArray(sh.shots) ? sh.shots : [];
+      const jb = await send({ type: "GET_JOB", bvid: info.bvid, cid: info.cid });
+      job = jb?.ok ? jb.job : null;
       pageReady = true;
       const types = [];
       if (subs.length) types.push("subtitle");
@@ -719,6 +897,10 @@
       el("reloadPage").style.display = "";
       subs = [];
       subsNeedLogin = false;
+      notes = [];
+      shots = [];
+      job = null;
+      noteEditingId = null;
       docSegments = null;
       outlineNodes = null;
       docStale = false;
@@ -798,6 +980,7 @@
         <span class="time">${fmt(s.t)}</span><span class="text">${s.text}</span>
         <button class="watch" data-t="${s.t}" type="button">看点</button>
         <button class="watch" data-edit-sub="${i}" type="button">改字</button>
+        <button class="watch" data-del-sub="${i}" type="button">删除</button>
       </div>`,
           )
           .join("")
@@ -808,7 +991,7 @@
         <button class="btn" id="uploadSrt" type="button">${hasSubs ? "上传/替换字幕" : "上传 SRT/VTT"}</button>
         <button class="btn" id="dlVideo" type="button">下载音频</button>
       </div>
-      <div class="sub-tip">字幕有缺失？下载音频 → 用转录工具（可人工校对）生成 SRT/VTT → 上传替换。替换后会清除已有纠错记录，文稿需重新生成。</div>
+      <div class="sub-tip">字幕有缺失？下载音频 → 用转录工具（可人工校对）生成 SRT/VTT → 上传替换。替换后会清除已有纠错记录，文稿/纲要需重新生成，请及时更新以免引用错位。</div>
       <div id="dlLinks"></div>`;
     return hasSubs ? `${header}${suspectsHtml()}${lines}${tools}` : `${header}${tools}`;
   }
@@ -818,10 +1001,9 @@
 
   function segTime(segmentId, fallbackTime) {
     if (Number.isFinite(fallbackTime)) return fallbackTime;
-    const m = /^s(\d+)$/.exec(segmentId || "");
-    if (!m) return null;
-    const s = subs[Number(m[1]) - 1];
-    return s ? s.t : null;
+    if (!segmentId) return null;
+    const hit = subs.find((s) => s && s.id === segmentId);
+    return hit ? hit.t : null;
   }
 
   function seekVideoBtn(time) {
@@ -854,9 +1036,15 @@
         <div class="corr-actions"><button class="watch" data-edit-unresolved="${escHtml(u.uid)}" type="button">改字</button><button class="watch" data-resolve-unresolved="${escHtml(u.uid)}" type="button">已修改</button><button class="watch" data-dismiss-unresolved="${escHtml(u.uid)}" type="button">保留原样</button></div>
       </div>`;
     });
+    const summaryParts = [];
+    if (pending) summaryParts.push(`${pending} 条待确认`);
+    if (unresolvedVisible.length) summaryParts.push(`${unresolvedVisible.length} 处待核实`);
+    if (!summaryParts.length) summaryParts.push(`已确认 ${active.length} 条`);
     return `<div class="corr-panel">
-      <div class="corr-head">纠错与存疑${pending ? ` · ${pending} 条待确认` : ""}</div>
-      ${corrItems.join("")}${unresolvedItems.join("")}
+      <button class="corr-head fold-toggle" id="correctionsToggle" type="button">
+        <span>纠错与存疑 · ${summaryParts.join(" · ")}</span><span class="fold-arrow">${correctionsOpen ? "▾" : "▸"}</span>
+      </button>
+      ${correctionsOpen ? `<div class="fold-body">${corrItems.join("")}${unresolvedItems.join("")}</div>` : ""}
     </div>`;
   }
 
@@ -868,19 +1056,19 @@
         ${hasPrevious ? '<button class="btn" id="restorePrevious" type="button">恢复上一版</button>' : ""}
         <button class="btn" id="exportDoc" type="button">导出 Markdown</button>
       </div>
-      ${docStale && !docStaleIgnored ? `<div class="stale-hint"><span>现在的文稿是在字幕改动之前生成的</span><button class="watch" id="staleRegen" data-gen="doc" type="button">重新生成</button><button class="watch" id="ignoreDocStale" type="button">忽略</button></div>` : ""}
-      ${correctionsHtml()}
+      ${docStale && !docStaleIgnored ? `<div class="stale-hint"><span>现在的文稿基于旧字幕生成，请及时重新生成，否则引用定位可能错位</span><button class="watch" id="staleRegen" data-gen="doc" type="button">重新生成</button><button class="watch" id="ignoreDocStale" type="button">忽略</button></div>` : ""}
       ${docSegments
         .map((d, i) => {
           const open = docExpanded[i] === true;
           return `
         <div class="doc-line${open ? " expanded" : ""}${i === docActiveIdx ? " active" : ""}" data-doc-idx="${i}">
-          <div class="doc-title">${d.title} <button class="watch" data-dt="${d.start}" type="button">观看</button> <button class="watch" data-doc-toggle="${i}" type="button">${open ? "收起" : "展开"}</button> <button class="watch" data-edit-doc="${i}" type="button">编辑</button></div>
+          <div class="doc-title">${d.title} <button class="watch" data-dt="${d.start}" type="button">观看</button> <button class="watch" data-doc-toggle="${i}" type="button">${open ? "收起" : "展开"}</button> <button class="watch" data-edit-doc="${i}" type="button">编辑</button>${docNoteMarksHtml(d.paragraph_id)}</div>
           <div class="card-meta">${fmt(d.start)}–${fmt(d.end)}</div>
-          <div class="card-body doc-body">${d.body || d.content}</div>
+          <div class="card-body doc-body">${renderDocBody(d)}</div>
         </div>`;
         })
-        .join("")}`;
+        .join("")}
+      ${correctionsHtml()}`;
   }
 
   function exportMarkdown() {
@@ -1064,13 +1252,16 @@
       parts.push(`<div class="chapter-title">授课思路</div>${s.sections.map((n) => outlineNodeHtml(n)).join("")}`);
     }
     if (s.unresolved?.length) {
+      const items = outlineUnresolvedOpen
+        ? `<div class="fold-body">${s.unresolved
+            .map((u) => {
+              const t = timeOf(u.paragraph_ids);
+              return `<div class="outline-unresolved-item">${escHtml(u.text || "")}${u.reason ? `——${escHtml(u.reason)}` : ""}${t ? ` <button class="watch" data-t="${t.time}" type="button">观看</button>` : ""}</div>`;
+            })
+            .join("")}</div>`
+        : "";
       parts.push(
-        `<div class="outline-unresolved"><div class="outline-unresolved-head">纲要待核实 ${s.unresolved.length} 条</div>${s.unresolved
-          .map((u) => {
-            const t = timeOf(u.paragraph_ids);
-            return `<div class="outline-unresolved-item">${escHtml(u.text || "")}${u.reason ? `——${escHtml(u.reason)}` : ""}${t ? ` <button class="watch" data-t="${t.time}" type="button">观看</button>` : ""}</div>`;
-          })
-          .join("")}</div>`,
+        `<div class="outline-unresolved"><button class="outline-unresolved-head fold-toggle" id="outlineUnresolvedToggle" type="button"><span>纲要待核实 ${s.unresolved.length} 条</span><span class="fold-arrow">${outlineUnresolvedOpen ? "▾" : "▸"}</span></button>${items}</div>`,
       );
     }
     return parts.join("");
@@ -1199,6 +1390,296 @@
   }
 
   // ---------- 渲染 ----------
+  function docNoteMarksHtml(paragraphId) {
+    if (!paragraphId) return "";
+    const counts = {};
+    for (const n of notes) {
+      if (n.paragraphId === paragraphId) counts[n.kind] = (counts[n.kind] || 0) + 1;
+    }
+    const parts = Object.entries(counts).map(([kind, c]) => `<span class="${kind}">${NOTE_KINDS[kind]?.mark || ""}${c > 1 ? " " + c : ""}</span>`);
+    return parts.length ? `<span class="note-para-marks">${parts.join("")}</span>` : "";
+  }
+
+  function renderDocBody(seg) {
+    const raw = String(seg.body || seg.content || "");
+    const list = notes.filter((n) => n.paragraphId && n.paragraphId === seg.paragraph_id && n.quote);
+    if (!list.length) return escHtml(raw);
+    const ranges = [];
+    for (const n of list) {
+      let s = Number.isInteger(n.quoteStart) ? n.quoteStart : -1;
+      let e = Number.isInteger(n.quoteEnd) ? n.quoteEnd : -1;
+      if (!(s >= 0 && e <= raw.length && e > s && raw.slice(s, e) === n.quote)) {
+        s = raw.indexOf(n.quote);
+        e = s >= 0 ? s + n.quote.length : -1;
+      }
+      if (s >= 0 && e > s) ranges.push({ s, e, kind: n.kind, id: n.id });
+    }
+    if (!ranges.length) return escHtml(raw);
+    ranges.sort((a, b) => a.s - b.s || b.e - a.e);
+    let html = "";
+    let pos = 0;
+    for (const r of ranges) {
+      if (r.s < pos) continue;
+      html += escHtml(raw.slice(pos, r.s));
+      html += `<mark class="doc-mark ${r.kind}" data-note-id="${r.id}">${escHtml(raw.slice(r.s, r.e))}</mark>`;
+      pos = r.e;
+    }
+    return html + escHtml(raw.slice(pos));
+  }
+
+  function notesCardHtml() {
+    if (!notes.length) return "";
+    const items = notes
+      .map((n) => {
+        const meta = NOTE_KINDS[n.kind] || { label: n.kind, mark: "" };
+        const editing = noteEditingId === n.id;
+        const resolved = n.kind === "question" && n.status === "resolved";
+        const paraTitle = n.paragraphTitle || (docSegments || []).find((d) => d.paragraph_id === n.paragraphId)?.title || "";
+        const textHtml = editing
+          ? `<div class="note-edit-row"><textarea id="noteEditInput" rows="2" placeholder="${escHtml(meta.placeholder || "补充文字（可选）")}">${escHtml(n.text || "")}</textarea><button class="btn" data-note-save="${n.id}" type="button">保存</button><button class="btn" data-note-cancel="${n.id}" type="button">取消</button></div>`
+          : n.text
+            ? `<div class="note-text">${escHtml(n.text)}</div>`
+            : "";
+        const actions = editing
+          ? ""
+          : `<div class="note-actions">
+              ${n.kind === "question" ? `<button data-note-resolve="${n.id}" type="button">${resolved ? "重新打开" : "标为已解决"}</button>` : ""}
+              <button data-note-edit="${n.id}" type="button">${n.text ? meta.editLabel : meta.addLabel}</button>
+              <button data-note-menu="${n.id}" type="button" title="更多">⋯</button>
+              ${resolved ? '<span class="note-muted">已解决</span>' : ""}
+            </div>`;
+        return `<div class="note-item${resolved ? " resolved" : ""}">
+          <div class="note-head">
+            <span class="note-badge ${n.kind}">${meta.mark} ${meta.label}</span>
+            <button class="note-time" data-t="${Number(n.time) || 0}" type="button">${fmt(Number(n.time) || 0)}</button>
+            ${paraTitle ? `<span class="note-para">${escHtml(paraTitle)}</span>` : ""}
+          </div>
+          ${n.quote ? `<div class="note-quote">${escHtml(n.quote)}</div>` : ""}
+          ${textHtml}${actions}
+        </div>`;
+      })
+      .join("");
+    return `<div class="card" id="notesCard"><div class="card-head">本集笔记 <span class="card-meta" style="margin:0;font-weight:400">${notes.length} 条</span></div>${items}</div>`;
+  }
+
+  function hideNoteComposer() {
+    noteComposerId = null;
+    const box = el("noteComposer");
+    if (box) box.style.display = "none";
+  }
+
+  function showNoteComposer(id, kind, rect) {
+    noteComposerId = id;
+    el("noteComposerTitle").textContent = `记为${noteLabel(kind)}`;
+    const input = el("noteComposerInput");
+    input.value = "";
+    input.placeholder = NOTE_KINDS[kind]?.placeholder || "补充文字（可选）";
+    input.dataset.paused = "";
+    const box = el("noteComposer");
+    box.style.display = "block";
+    box.style.left = `${Math.max(8, Math.min(window.innerWidth - 248, rect.left))}px`;
+    box.style.top = `${Math.max(8, Math.min(window.innerHeight - 150, rect.bottom + 6))}px`;
+  }
+
+  async function saveComposerText() {
+    if (!noteComposerId) return;
+    const id = noteComposerId;
+    const text = el("noteComposerInput").value.trim();
+    hideNoteComposer();
+    if (!text) return;
+    const r = await send({ type: "UPDATE_NOTE", id, patch: { text } });
+    if (r?.ok) {
+      notes = Array.isArray(r.notes) ? r.notes : notes;
+      render();
+    } else {
+      el("status").textContent = (r && r.error) || "保存失败";
+    }
+  }
+
+  function hideNotePopup() {
+    notePopupId = null;
+    notePopupEditing = false;
+    const box = el("notePopup");
+    if (box) box.style.display = "none";
+  }
+
+  function positionNotePopup(rect) {
+    const box = el("notePopup");
+    box.style.display = "block";
+    const h = box.offsetHeight || 120;
+    const top = rect.top - h - 8 >= 8 ? rect.top - h - 8 : Math.min(window.innerHeight - h - 8, rect.bottom + 8);
+    box.style.left = `${Math.max(8, Math.min(window.innerWidth - 248, rect.left))}px`;
+    box.style.top = `${Math.max(8, top)}px`;
+  }
+
+  function renderNotePopup() {
+    const n = notes.find((x) => x.id === notePopupId);
+    if (!n) {
+      hideNotePopup();
+      return;
+    }
+    const meta = NOTE_KINDS[n.kind] || { label: n.kind, mark: "", placeholder: "补充文字（可选）", addLabel: "补充", editLabel: "修改" };
+    const badge = el("notePopupBadge");
+    badge.className = `note-badge ${n.kind}`;
+    badge.textContent = `${meta.mark} ${meta.label}`;
+    const timeBtn = el("notePopupTime");
+    timeBtn.textContent = fmt(Number(n.time) || 0);
+    timeBtn.dataset.t = String(Number(n.time) || 0);
+    const quoteEl = el("notePopupQuote");
+    quoteEl.textContent = n.quote || "";
+    quoteEl.style.display = n.quote ? "block" : "none";
+    const textEl = el("notePopupText");
+    textEl.textContent = n.text || "（还没补充文字）";
+    textEl.className = n.text ? "note-text" : "note-text note-empty-text";
+    const resolved = n.kind === "question" && n.status === "resolved";
+    const resolveBtn = el("notePopupResolve");
+    resolveBtn.style.display = n.kind === "question" ? "" : "none";
+    resolveBtn.textContent = resolved ? "重新打开" : "标为已解决";
+    el("notePopupEditBtn").textContent = n.text ? meta.editLabel : meta.addLabel;
+    const editing = notePopupEditing;
+    el("notePopupEditBox").style.display = editing ? "block" : "none";
+    el("notePopupActions").style.display = editing ? "none" : "flex";
+    textEl.style.display = editing ? "none" : "block";
+    if (editing) {
+      const input = el("notePopupInput");
+      input.placeholder = meta.placeholder || "补充文字（可选）";
+      input.value = n.text || "";
+    }
+  }
+
+  function showNotePopup(id, rect) {
+    if (!notes.some((x) => x.id === id)) return;
+    hideNoteComposer();
+    hideNotePopup();
+    notePopupId = id;
+    notePopupEditing = false;
+    renderNotePopup();
+    positionNotePopup(rect);
+  }
+
+  async function updateNoteAndRender(id, patch, { hidePopup = false } = {}) {
+    const r = await send({ type: "UPDATE_NOTE", id, patch });
+    if (!r?.ok) {
+      el("status").textContent = (r && r.error) || "保存失败";
+      return;
+    }
+    notes = Array.isArray(r.notes) ? r.notes : notes;
+    render();
+    if (hidePopup) hideNotePopup();
+    else renderNotePopup();
+  }
+
+  async function deleteNoteAndRender(id) {
+    const r = await send({ type: "DELETE_NOTE", id });
+    if (!r?.ok) {
+      el("status").textContent = (r && r.error) || "删除失败";
+      return;
+    }
+    notes = Array.isArray(r.notes) ? r.notes : notes;
+    hideNotePopup();
+    el("status").textContent = "已删除";
+    render();
+  }
+
+  function shotsCardHtml() {
+    if (!shots.length) return "";
+    const items = shots
+      .map(
+        (s) =>
+          `<button class="shot-item" data-shot-view="${s.id}" type="button" title="查看画面"><img src="${s.image}" alt="" /><span class="shot-time">${fmt(Number(s.time) || 0)}</span></button>`,
+      )
+      .join("");
+    return `<div class="card" id="shotsCard"><div class="card-head">本集画面 <span class="card-meta" style="margin:0;font-weight:400">${shots.length} 张</span></div><div class="shot-grid">${items}</div></div>`;
+  }
+
+  function hideShotView() {
+    shotViewId = null;
+    const mask = el("shotView");
+    if (mask) mask.style.display = "none";
+  }
+
+  function showShotView(id) {
+    const s = shots.find((x) => x.id === id);
+    if (!s) return;
+    shotViewId = id;
+    el("shotViewImg").src = s.image;
+    el("shotViewMeta").textContent = `${fmt(Number(s.time) || 0)}${s.paragraphTitle ? " · " + s.paragraphTitle : ""}`;
+    el("shotView").style.display = "flex";
+  }
+
+  async function deleteShotById(id) {
+    const r = await send({ type: "DELETE_SHOT", id });
+    if (r?.ok) {
+      shots = Array.isArray(r.shots) ? r.shots : shots;
+      hideShotView();
+      render();
+    } else {
+      el("status").textContent = (r && r.error) || "删除失败";
+    }
+  }
+
+  async function takeShot() {
+    el("status").textContent = "正在截取画面…";
+    const r = await send({ type: "TAKE_SHOT" });
+    if (!r?.ok) {
+      el("status").textContent = (r && r.error) || "截屏失败";
+      return;
+    }
+    shots = Array.isArray(r.shots) ? r.shots : shots;
+    el("status").textContent = "已截下当前画面";
+    render();
+  }
+
+  async function saveNoteFromSelection(kind) {
+    if (!docSel || !docSegments) return;
+    const seg = docSegments[docSel.docIdx];
+    const { text: quote, start, end, rect } = docSel;
+    el("docSelBar").style.display = "none";
+    docSel = null;
+    window.getSelection()?.removeAllRanges();
+    const r = await send({
+      type: "SAVE_NOTE",
+      note: {
+        kind,
+        quote,
+        quoteStart: Number.isInteger(start) ? start : null,
+        quoteEnd: Number.isInteger(end) ? end : null,
+        paragraphId: seg?.paragraph_id || null,
+        paragraphTitle: seg?.title || null,
+        time: Number(seg?.start) || 0,
+      },
+    });
+    if (r?.ok) {
+      notes = Array.isArray(r.notes) ? r.notes : notes;
+      el("status").textContent = `已记为${noteLabel(kind)}`;
+      render();
+      // 重点多数是纯高亮划线，不弹输入框（碍事）；疑问/想法更常需要当场写，仍弹输入框
+      if (r.id != null && rect && kind !== "keypoint") showNoteComposer(r.id, kind, rect);
+    } else {
+      el("status").textContent = (r && r.error) || "记录失败";
+    }
+  }
+
+  async function saveNoteText(id) {
+    const ta = el("noteEditInput");
+    const text = ta ? ta.value.trim() : "";
+    const r = await send({ type: "UPDATE_NOTE", id, patch: { text } });
+    noteEditingId = null;
+    if (r?.ok) notes = Array.isArray(r.notes) ? r.notes : notes;
+    else el("status").textContent = (r && r.error) || "保存失败";
+    render();
+  }
+
+  async function toggleNoteResolved(id) {
+    const n = notes.find((x) => x.id === id);
+    if (!n) return;
+    const r = await send({ type: "UPDATE_NOTE", id, patch: { status: n.status === "resolved" ? "open" : "resolved" } });
+    if (r?.ok) {
+      notes = Array.isArray(r.notes) ? r.notes : notes;
+      render();
+    }
+  }
+
   function updateSceneBar() {
     document.querySelectorAll("#sceneSeg .tab").forEach((t) => t.classList.toggle("active", t.dataset.scene === scene));
     const btn = el("videoSubToggle");
@@ -1223,7 +1704,10 @@
     const selBar = el("docSelBar");
     if (selBar) selBar.style.display = "none";
     if (needsStudy) {
+      hideFollowBack();
       el("sceneBar").style.display = "none";
+      el("playBar").style.display = "flex";
+      updatePlayBar();
       body.innerHTML = `
         <div class="card">
           <div class="card-head">开始听课</div>
@@ -1233,21 +1717,33 @@
       return;
     }
     el("sceneBar").style.display = "flex";
+    el("playBar").style.display = pageReady ? "flex" : "none";
+    updatePlayBar();
     updateSceneBar();
     if (scene === "review") {
-      body.innerHTML = `<div class="card"><div class="card-head">核心纲要</div>${outlineHtml()}</div>`;
+      hideFollowBack();
+      const outlineJob = jobForOutline();
+      const outlineCard = !outlineNodes && outlineJob
+        ? `<div class="card"><div class="card-head">核心纲要</div>${jobProgressCardHtml()}</div>`
+        : `<div class="card"><div class="card-head">核心纲要</div>${outlineNodes ? jobBannerHtml() : ""}${outlineHtml()}</div>`;
+      body.innerHTML = `${outlineCard}${notesCardHtml()}${shotsCardHtml()}`;
     } else {
-      body.innerHTML = `
-          <div class="card" id="docCard">${
-            docSegments
-              ? `<div class="card-head">精读文稿</div>${docSegmentsHtml()}`
-              : `
+      let docCard;
+      if (docSegments) {
+        docCard = `<div class="card-head">精读文稿 <button class="btn" id="docFontBtn" type="button" title="文稿字号（小 / 中 / 大）">字号</button></div>${jobBannerHtml()}${docSegmentsHtml()}`;
+      } else if (job) {
+        docCard = `<div class="card-head">精读文稿</div>${jobProgressCardHtml()}`;
+      } else {
+        docCard = `
             <div class="card-head">精读文稿 <button class="btn" id="genContent" type="button">生成</button></div>
             <div class="card-meta">由 AI 从字幕整理 · 点击「观看」定位</div>
             <div class="card-body">点击「生成」整理当前视频的授课实录，并同时生成核心纲要。</div>
-            ${noApiKeyHintHtml()}`
-          }
-          </div>
+            ${noApiKeyHintHtml()}`;
+      }
+      body.innerHTML = `
+          <div class="card" id="docCard">${docCard}</div>
+          ${notesCardHtml()}
+          ${shotsCardHtml()}
           <div id="subs">${subsHtml()}</div>`;
     }
     fitExpandButtons();
@@ -1517,7 +2013,6 @@
   }
 
   // ---------- 动作 ----------
-  let busy = false; // 生成期间防重复点击
   let syncing = false; // 全量同步期间防重复点击
 
   function openConfirm({ title, text, okText = "确认", onOk }) {
@@ -1533,75 +2028,46 @@
     el("srtConfirm").style.display = "none";
   }
 
-  function applyDocResult(r) {
-    if (Array.isArray(r.subtitles)) subs = r.subtitles;
-    docSegments = r.segments;
-    corrections = Array.isArray(r.corrections) ? r.corrections : [];
-    unresolved = Array.isArray(r.unresolved) ? r.unresolved.filter(isOpenUnresolved) : [];
-    docStale = false;
-    docStaleIgnored = false;
-    docUnconfirmed = !!r.basedOnUnconfirmed;
-    docManuallyEdited = false;
-    fromPublic.subtitle = false;
-    fromPublic.document = false;
-    hasPrevious = !!r.hasPrevious;
-  }
-
-  // D8：首次生成依次走完两步（文稿先落库可读，再生成纲要；纲要失败保留文稿）
-  async function generateAll() {
-    if (busy) return;
-    if (docSegments) return generateDocument();
-    busy = true;
-    el("status").textContent = "正在生成精读文稿（AI 整理中）…";
-    try {
-      const r = await send({ type: "GENERATE_DOCUMENT" });
-      if (!(r?.ok && r.segments?.length)) {
-        el("status").textContent = (r && r.error) || "生成失败";
-        return;
-      }
-      applyDocResult(r);
+  // ---------- 后台生成（ADR 0020）：点生成只启动任务，进度与结果由 job 事件驱动 ----------
+  async function startGeneration(mode, { snapshot = true } = {}) {
+    if (job?.status === "running") return;
+    const r = await send({ type: "START_GENERATION", mode, snapshot });
+    if (r?.ok) {
+      const key = lastInfo ? `${lastInfo.bvid}:${lastInfo.cid}` : "";
+      job = r.job || { videoKey: key, mode, status: "running", phase: "prep", percent: 2, message: "准备中…" };
+      el("status").textContent = "已开始后台生成，可以继续听课、记笔记";
       render();
-    } finally {
-      busy = false;
+    } else {
+      el("status").textContent = (r && r.error) || "生成启动失败";
+      if (r?.job) {
+        job = r.job;
+        render();
+      }
     }
-    await runOutlineGeneration({ snapshot: false });
   }
 
-  async function generateDocument() {
-    if (busy) return;
+  function generateAll() {
+    if (job?.status === "running") return;
+    if (docSegments) return generateDocument();
+    return startGeneration("all");
+  }
+
+  function generateDocument() {
+    if (job?.status === "running") return;
     if (docManuallyEdited && docSegments) {
       openConfirm({
         title: "覆盖手动修改",
         text: "重新生成将覆盖你手动修改的精读文稿，是否继续？",
         okText: "继续生成",
-        onOk: () => runDocumentGeneration(),
+        onOk: () => startGeneration("document"),
       });
       return;
     }
-    return runDocumentGeneration();
+    return startGeneration("document");
   }
 
-  async function runDocumentGeneration() {
-    if (busy) return;
-    busy = true;
-    el("status").textContent = "正在生成精读文稿（AI 整理中）…";
-    try {
-      const r = await send({ type: "GENERATE_DOCUMENT" });
-      if (r?.ok && r.segments?.length) {
-        applyDocResult(r);
-        if (outlineNodes) outlineStale = true;
-        el("status").textContent = outlineNodes ? "精读文稿已更新，核心纲要待更新" : "精读文稿已生成";
-      } else {
-        el("status").textContent = (r && r.error) || "生成失败";
-      }
-    } finally {
-      busy = false;
-      render();
-    }
-  }
-
-  async function generateOutline() {
-    if (busy) return;
+  function generateOutline() {
+    if (job?.status === "running") return;
     if (!docSegments) {
       el("status").textContent = "需先生成精读文稿";
       return;
@@ -1611,36 +2077,78 @@
         title: "覆盖手动修改",
         text: "重新生成纲要将覆盖你手动修改的核心纲要，是否继续？",
         okText: "继续生成",
-        onOk: () => runOutlineGeneration(),
+        onOk: () => startGeneration("outline", { snapshot: true }),
       });
       return;
     }
-    return runOutlineGeneration();
+    return startGeneration("outline", { snapshot: true });
   }
 
-  async function runOutlineGeneration({ snapshot = true } = {}) {
-    if (busy) return;
-    busy = true;
-    el("status").textContent = "正在生成核心纲要（AI 提炼中）…";
-    render();
-    try {
-      const r = await send({ type: "GENERATE_OUTLINE", snapshot });
-      if (r?.ok && r.nodes && !Array.isArray(r.nodes)) {
-        outlineNodes = normalizeOutlineShape(r.nodes);
-        outlineStale = false;
-        outlineManuallyEdited = false;
-        outlineEditing = false;
-        outlineDraft = null;
-        fromPublic.outline = false;
-        hasPrevious = !!r.hasPrevious;
-        el("status").textContent = "核心纲要已生成";
-      } else {
-        el("status").textContent = `核心纲要生成失败：${(r && r.error) || "未知错误"}（文稿保留，可重试）`;
-      }
-    } finally {
-      busy = false;
-      render();
+  function isTypingInPanel() {
+    const a = document.activeElement;
+    return !!(a && (a.tagName === "TEXTAREA" || a.tagName === "INPUT"));
+  }
+
+  function onGenerationDone(mode) {
+    job = null;
+    const text = mode === "all" ? "文稿与纲要已生成" : mode === "outline" ? "核心纲要已生成" : "文稿已生成";
+    pendingGenDoneText = text;
+    if (isTypingInPanel()) {
+      pendingGenDone = true;
+      el("status").textContent = `${text}（完成编辑后刷新）`;
+      return;
     }
+    pendingGenDone = false;
+    refresh().then(() => {
+      el("status").textContent = text;
+    });
+  }
+
+  function updateJobProgress(next) {
+    job = next;
+    const pct = `${next.percent || 0}%`;
+    const msg = next.message || "";
+    document.querySelectorAll("[data-job-percent]").forEach((n) => (n.textContent = pct));
+    document.querySelectorAll("[data-job-msg]").forEach((n) => (n.textContent = msg));
+    document.querySelectorAll("[data-job-bar]").forEach((n) => (n.style.width = pct));
+    if (!document.querySelector("[data-job-percent]") && !isTypingInPanel()) render();
+  }
+
+  function jobProgressCardHtml() {
+    if (!job) return "";
+    if (job.status === "running") {
+      const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+      return `<div class="job-progress">
+        <div class="job-row"><span>正在后台生成${escHtml(JOB_MODE_LABELS[job.mode] || "内容")}</span><span class="job-pct" data-job-percent>${pct}%</span></div>
+        <div class="gen-bar"><i data-job-bar style="width: ${pct}%"></i></div>
+        <div class="job-step" data-job-msg>${escHtml(job.message || "准备中…")}</div>
+        <div class="job-note">可以继续听课、记笔记；生成完成后会自动出现在这里，不用停在这一页等。</div>
+      </div>`;
+    }
+    return `<div class="job-progress failed">
+      <div class="job-row"><span>生成失败</span></div>
+      <div class="job-step">${escHtml(job.error || "未知错误")}</div>
+      <div class="job-actions"><button class="btn" id="jobRetry" type="button">重试</button></div>
+    </div>`;
+  }
+
+  // 旧稿存在时（重新生成 / 上次失败）显示的置顶小条
+  function jobBannerHtml() {
+    if (!job) return "";
+    if (job.status === "running") {
+      const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+      return `<div class="job-banner">
+        <span class="job-banner-title">⟳ 重新生成中</span>
+        <span class="job-pct" data-job-percent>${pct}%</span>
+        <span class="job-banner-msg" data-job-msg>${escHtml(job.message || "")}</span>
+        <span class="gen-bar job-banner-bar"><i data-job-bar style="width: ${pct}%"></i></span>
+      </div>`;
+    }
+    return `<div class="job-banner failed"><span>上次生成失败：${escHtml(job.error || "未知错误")}</span><button class="btn" id="jobRetry" type="button">重试</button></div>`;
+  }
+
+  function jobForOutline() {
+    return job && (job.mode === "all" || job.mode === "outline") ? job : null;
   }
 
   function restorePreviousFlow() {
@@ -1771,7 +2279,7 @@
       const s = subs[state.index];
       if (!s) return;
       el("editTitle").textContent = "修改字幕";
-      el("editMeta").textContent = fmt(s.t);
+      el("editMeta").textContent = `${fmt(s.t)} · 清空内容保存需确认后删除该字幕行`;
       el("editField1").style.display = "";
       el("editInput").value = s.text;
       el("editSave").style.display = "";
@@ -1846,19 +2354,26 @@
       return;
     }
     const text = el("editInput").value.trim();
-    if (!text) {
-      el("status").textContent = "字幕内容不能为空";
-      return;
-    }
     if (editState.mode === "sub") {
+      if (!text) {
+        const index = editState.index;
+        closeEditModal();
+        confirmDeleteSubtitle(index);
+        return;
+      }
       const r = await send({ type: "EDIT_SUBTITLE_LINE", index: editState.index, text });
       if (r?.ok) {
         if (Array.isArray(r.subtitles)) subs = r.subtitles;
         if (Array.isArray(r.corrections)) corrections = r.corrections;
-        docStale = !!docSegments;
+        const deleted = r.removedId !== undefined;
+        if (deleted) activeIdx = -1;
+        docStale = !!(r.docStale || docSegments);
         docStaleIgnored = false;
+        if (r.outlineStale) outlineStale = true;
         closeEditModal();
-        el("status").textContent = docStale ? "字幕已修改，文稿待重新生成" : "字幕已修改";
+        el("status").textContent = deleted
+          ? docStale ? "字幕行已删除，文稿待重新生成" : "字幕行已删除"
+          : docStale ? "字幕已修改，文稿待重新生成" : "字幕已修改";
         render();
       } else {
         el("status").textContent = (r && r.error) || "保存失败";
@@ -1866,21 +2381,41 @@
     }
   }
 
-  async function locateDocSelection() {
-    const sel = docSel;
-    if (!sel) return;
-    el("docSelBar").style.display = "none";
-    const seg = docSegments && docSegments[sel.docIdx];
-    const segmentIds = (seg && seg.source_segment_ids) || [];
-    const r = await send({ type: "FIND_SUBTITLE_LINES", segmentIds, query: sel.text });
-    if (!r?.ok) {
-      el("status").textContent = (r && r.error) || "查找字幕行失败";
-      return;
+  function confirmDeleteSubtitle(index) {
+    const s = subs[index];
+    if (!s) return;
+    const one = String(s.text || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const preview = one.length > 60 ? one.slice(0, 60) + "…" : one;
+    openConfirm({
+      title: "删除字幕行",
+      text: [
+        `${fmt(s.t)}  ${preview}`,
+        "删除后该行编号不复用；对应的纠错记录会一并清除，已有文稿/纲要将标记待更新。",
+      ].join("\n"),
+      okText: "确认删除",
+      onOk: () => {
+        const cur = s.id ? subs.findIndex((x) => x && x.id === s.id) : index;
+        deleteSubtitleLine(cur >= 0 ? cur : index);
+      },
+    });
+  }
+
+  async function deleteSubtitleLine(index) {
+    const r = await send({ type: "DELETE_SUBTITLE_LINE", index });
+    if (r?.ok) {
+      if (Array.isArray(r.subtitles)) subs = r.subtitles;
+      if (Array.isArray(r.corrections)) corrections = r.corrections;
+      if (r.outlineStale) outlineStale = true;
+      activeIdx = -1;
+      docStale = !!(r.docStale || docSegments);
+      docStaleIgnored = false;
+      el("status").textContent = docStale ? "字幕行已删除，文稿待重新生成" : "字幕行已删除";
+      render();
+    } else {
+      el("status").textContent = (r && r.error) || "删除失败";
     }
-    const candidates = Array.isArray(r.candidates) ? r.candidates : [];
-    if (candidates.length === 1) openEditModal({ mode: "sub", index: candidates[0].index });
-    else if (candidates.length > 1) openEditModal({ mode: "candidates", candidates, query: sel.text });
-    else openEditModal({ mode: "notfound", query: sel.text });
   }
 
   async function updateSubtitleSuspect(id, status) {
@@ -1956,6 +2491,7 @@
         suspects = [];
         docStale = !!docSegments;
         docStaleIgnored = false;
+        if (outlineNodes) outlineStale = true;
         fromPublic.subtitle = false;
         el("status").textContent = docStale ? "字幕已替换，文稿待重新生成" : "字幕就绪（用户上传）";
         render();
@@ -1999,7 +2535,7 @@
         srtPreviewText(items),
       ];
       if (replacing) {
-        lines.push("· 已有精读文稿将标记待更新，需重新生成");
+        lines.push("· 已有文稿/纲要将标记待更新，请及时重新生成，否则引用定位可能错位");
         lines.push("· 已有字幕纠错记录将被清除");
         lines.push("· 登录状态下会自动同步并覆盖云端最新字幕");
       }
@@ -2029,6 +2565,69 @@
   // 委托挂 document：头部登录按钮等元素在 #body 内容容器之外
   document.addEventListener("click", (e) => {
     interactedSinceRefresh = true;
+    if (e.target.closest("#correctionsToggle")) {
+      correctionsOpen = !correctionsOpen;
+      render();
+      return;
+    }
+    if (e.target.closest("#outlineUnresolvedToggle")) {
+      outlineUnresolvedOpen = !outlineUnresolvedOpen;
+      render();
+      return;
+    }
+    if (e.target.closest("#jobRetry")) {
+      startGeneration(job?.mode || "document", { snapshot: true });
+      return;
+    }
+    if (e.target.closest("#docFontBtn")) {
+      const order = ["small", "normal", "large"];
+      docFont = order[(order.indexOf(docFont) + 1) % order.length];
+      chrome.storage.local.set({ keban_doc_font: docFont });
+      applyDocFont();
+      el("status").textContent = `文稿字号：${{ small: "小", normal: "中", large: "大" }[docFont]}`;
+      return;
+    }
+    const shotBtn = e.target.closest("[data-shot-view]");
+    if (shotBtn) {
+      showShotView(Number(shotBtn.dataset.shotView));
+      return;
+    }
+    const noteMenuBtn = e.target.closest("[data-note-menu]");
+    if (noteMenuBtn) {
+      showNotePopup(Number(noteMenuBtn.dataset.noteMenu), noteMenuBtn.getBoundingClientRect());
+      return;
+    }
+    const docMark = e.target.closest("mark.doc-mark[data-note-id]");
+    if (docMark) {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) {
+        showNotePopup(Number(docMark.dataset.noteId), docMark.getBoundingClientRect());
+        return;
+      }
+    }
+    const noteEditBtn = e.target.closest("[data-note-edit]");
+    if (noteEditBtn) {
+      noteEditingId = Number(noteEditBtn.dataset.noteEdit);
+      send({ type: "PAUSE_VIDEO" });
+      render();
+      el("noteEditInput")?.focus();
+      return;
+    }
+    if (e.target.closest("[data-note-cancel]")) {
+      noteEditingId = null;
+      render();
+      return;
+    }
+    const noteSaveBtn = e.target.closest("[data-note-save]");
+    if (noteSaveBtn) {
+      saveNoteText(Number(noteSaveBtn.dataset.noteSave));
+      return;
+    }
+    const noteResolveBtn = e.target.closest("[data-note-resolve]");
+    if (noteResolveBtn) {
+      toggleNoteResolved(Number(noteResolveBtn.dataset.noteResolve));
+      return;
+    }
     if (e.target.closest("#startStudy")) {
       el("status").textContent = "正在开始听课…";
       (async () => {
@@ -2067,13 +2666,23 @@
     // 显性观看（不冒泡干扰文本选中）
     const tBtn = e.target.closest("[data-t]");
     if (tBtn) {
-      track("seek_click", { payload: { kind: tBtn.closest("#subs") ? "subtitle" : "outline" } });
+      track("seek_click", {
+        payload: {
+          kind: tBtn.closest("#subs")
+            ? "subtitle"
+            : tBtn.closest("#notesCard") || tBtn.closest("#notePopup")
+              ? "note"
+              : "outline",
+        },
+      });
+      resumeFollow();
       send({ type: "SEEK_TO", time: Number(tBtn.dataset.t) });
       return;
     }
     const dwt = e.target.closest("[data-dt]");
     if (dwt) {
       track("seek_click", { payload: { kind: "document" } });
+      resumeFollow();
       send({ type: "SEEK_TO", time: Number(dwt.dataset.dt) });
       return;
     }
@@ -2149,6 +2758,11 @@
     const editSubBtn = e.target.closest("[data-edit-sub]");
     if (editSubBtn) {
       openEditModal({ mode: "sub", index: Number(editSubBtn.dataset.editSub) });
+      return;
+    }
+    const delSubBtn = e.target.closest("[data-del-sub]");
+    if (delSubBtn) {
+      confirmDeleteSubtitle(Number(delSubBtn.dataset.delSub));
       return;
     }
     const editDocBtn = e.target.closest("[data-edit-doc]");
@@ -2275,10 +2889,23 @@
       docSel = null;
       return;
     }
-    docSel = { docIdx: Number(docLine.dataset.docIdx), text };
-    const rect = sel.getRangeAt(0).getBoundingClientRect();
+    const range = sel.getRangeAt(0);
+    const rect = range.getBoundingClientRect();
+    const pre = document.createRange();
+    pre.selectNodeContents(bodyEl);
+    pre.setEnd(range.startContainer, range.startOffset);
+    const rawSel = range.toString();
+    const lead = rawSel.indexOf(text);
+    const start = pre.toString().length + (lead >= 0 ? lead : 0);
+    docSel = {
+      docIdx: Number(docLine.dataset.docIdx),
+      text,
+      start,
+      end: start + text.length,
+      rect: { left: rect.left, bottom: rect.bottom },
+    };
     const bar = el("docSelBar");
-    bar.style.left = `${Math.max(8, Math.min(window.innerWidth - 150, rect.left))}px`;
+    bar.style.left = `${Math.max(8, Math.min(window.innerWidth - 230, rect.left))}px`;
     bar.style.top = `${Math.max(8, Math.min(window.innerHeight - 40, rect.bottom + 6))}px`;
     bar.style.display = "flex";
   });
@@ -2290,10 +2917,139 @@
     el("docSelBar").style.display = "none";
     openEditModal({ mode: "doc", index: idx });
   });
-  el("docSelSub").addEventListener("mousedown", (e) => e.preventDefault());
-  el("docSelSub").addEventListener("click", (e) => {
-    e.stopPropagation();
-    locateDocSelection();
+  for (const [id, kind] of [
+    ["docSelQuestion", "question"],
+    ["docSelKeypoint", "keypoint"],
+    ["docSelThought", "thought"],
+  ]) {
+    el(id).addEventListener("mousedown", (e) => e.preventDefault());
+    el(id).addEventListener("click", (e) => {
+      e.stopPropagation();
+      saveNoteFromSelection(kind);
+    });
+  }
+  el("noteComposerInput").addEventListener("focus", () => {
+    if (el("noteComposerInput").dataset.paused) return;
+    el("noteComposerInput").dataset.paused = "1";
+    send({ type: "PAUSE_VIDEO" });
+  });
+  el("noteComposerInput").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      hideNoteComposer();
+    } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      saveComposerText();
+    }
+  });
+  el("noteComposerSkip").addEventListener("click", () => hideNoteComposer());
+  el("noteComposerSave").addEventListener("click", () => saveComposerText());
+  el("notePopupClose").addEventListener("click", () => hideNotePopup());
+  el("notePopupDel").addEventListener("click", () => {
+    if (notePopupId != null) deleteNoteAndRender(notePopupId);
+  });
+  el("notePopupResolve").addEventListener("click", () => {
+    const n = notes.find((x) => x.id === notePopupId);
+    if (n) updateNoteAndRender(n.id, { status: n.status === "resolved" ? "open" : "resolved" });
+  });
+  el("notePopupEditBtn").addEventListener("click", () => {
+    notePopupEditing = true;
+    renderNotePopup();
+    const input = el("notePopupInput");
+    input.dataset.paused = "";
+    input.focus();
+  });
+  el("notePopupCancelEdit").addEventListener("click", () => {
+    notePopupEditing = false;
+    renderNotePopup();
+  });
+  el("notePopupSave").addEventListener("click", () => {
+    if (notePopupId == null) return;
+    const text = el("notePopupInput").value.trim();
+    updateNoteAndRender(notePopupId, { text }, { hidePopup: true });
+  });
+  el("playToggle").addEventListener("click", async () => {
+    const r = await send({ type: "TOGGLE_PLAY" });
+    if (r?.ok && playerState) {
+      playerState.playing = !!r.playing;
+      if (r.playing) resumeFollow();
+      updatePlayBar();
+    }
+  });
+  el("playBack5").addEventListener("click", () => {
+    const t = Math.max(0, (playerState?.currentTime || 0) - 5);
+    send({ type: "SEEK_TO", time: t });
+  });
+  el("playReplay").addEventListener("click", () => {
+    const t = playerState?.currentTime || 0;
+    let start = null;
+    const seg = (docSegments || []).find((d) => t >= d.start && t < d.end);
+    if (seg) start = seg.start;
+    else {
+      for (let i = subs.length - 1; i >= 0; i--) {
+        if (subs[i].t <= t) {
+          start = subs[i].t;
+          break;
+        }
+      }
+    }
+    if (start == null) start = Math.max(0, t - 5);
+    send({ type: "SEEK_TO", time: start });
+  });
+  el("playRate").addEventListener("click", async () => {
+    const cur = playerState?.playbackRate || 1;
+    const next = PLAY_RATES[(PLAY_RATES.indexOf(cur) + 1) % PLAY_RATES.length];
+    const r = await send({ type: "SET_PLAY_RATE", rate: next });
+    if (r?.ok && playerState) {
+      playerState.playbackRate = next;
+      updatePlayBar();
+    }
+  });
+  el("playShot").addEventListener("click", () => takeShot());
+  el("shotViewClose").addEventListener("click", () => hideShotView());
+  el("shotView").addEventListener("click", (e) => {
+    if (e.target === el("shotView")) hideShotView();
+  });
+  el("shotViewDel").addEventListener("click", () => {
+    if (shotViewId != null) deleteShotById(shotViewId);
+  });
+  el("shotViewSeek").addEventListener("click", () => {
+    const s = shots.find((x) => x.id === shotViewId);
+    if (s) send({ type: "SEEK_TO", time: Number(s.time) || 0 });
+    hideShotView();
+  });
+  for (const evt of ["wheel", "touchmove"]) {
+    el("body").addEventListener(
+      evt,
+      () => {
+        if (!pageReady || scene !== "listen") return;
+        followSuspended = true;
+        showFollowBack();
+      },
+      { passive: true },
+    );
+  }
+  el("followBack").addEventListener("click", () => {
+    resumeFollow();
+    const segs = docSegments || [];
+    let di = docActiveIdx;
+    if (di < 0) {
+      const t = playerState?.currentTime || 0;
+      di = segs.findIndex((d) => t >= d.start && t < d.end);
+    }
+    if (di >= 0) {
+      const line = document.querySelector(`[data-doc-idx="${di}"]`);
+      if (line) scrollBodyToEl(line);
+      return;
+    }
+    const subLine = document.querySelector("#subs .line.active");
+    if (subLine) scrollBodyToEl(subLine, { align: "center" });
+  });
+  el("notePopupInput").addEventListener("focus", () => {
+    const input = el("notePopupInput");
+    if (input.dataset.paused) return;
+    input.dataset.paused = "1";
+    send({ type: "PAUSE_VIDEO" });
   });
   el("editMask").addEventListener("click", (e) => {
     if (e.target === el("editMask")) closeEditModal();
@@ -2332,25 +3088,31 @@
         break;
       }
     }
-    if (di === docActiveIdx) return;
-    docActiveIdx = di;
-    document.querySelectorAll("[data-doc-idx]").forEach((l) => {
-      l.classList.toggle("active", l.dataset.docIdx === String(di));
-    });
-    // 高亮段落若收起则自动展开（仅 DOM 局部更新，不重渲染）
-    if (di >= 0 && docExpanded[di] !== true) {
-      docExpanded = Object.assign({}, docExpanded);
-      docExpanded[di] = true;
-      const line = document.querySelector(`[data-doc-idx="${di}"]`);
-      if (line) {
-        line.classList.add("expanded");
-        const toggle = line.querySelector("[data-doc-toggle]");
-        if (toggle) toggle.textContent = "收起";
+    if (di !== docActiveIdx) {
+      docActiveIdx = di;
+      document.querySelectorAll("[data-doc-idx]").forEach((l) => {
+        l.classList.toggle("active", l.dataset.docIdx === String(di));
+      });
+      // 高亮段落若收起则自动展开（仅 DOM 局部更新，不重渲染）
+      if (di >= 0 && docExpanded[di] !== true) {
+        docExpanded = Object.assign({}, docExpanded);
+        docExpanded[di] = true;
+        const line = document.querySelector(`[data-doc-idx="${di}"]`);
+        if (line) {
+          line.classList.add("expanded");
+          const toggle = line.querySelector("[data-doc-toggle]");
+          if (toggle) toggle.textContent = "收起";
+        }
       }
     }
+    if (di >= 0) followDocScroll(currentTime);
   }
 
   setInterval(async () => {
+    if (!isContextValid()) {
+      markContextInvalidated();
+      return;
+    }
     const info = await send({ type: "GET_PAGE_INFO" });
     if (!info?.ok) {
       pageReady = false;
@@ -2369,10 +3131,16 @@
       refresh();
       return;
     }
-    if (!subs.length && !docSegments) return;
+    if (!pageReady && !needsStudy) return;
     const st = await send({ type: "GET_PLAYER_STATE" });
     playerState = st?.ok ? st : null;
-    if (!st?.ok) return;
+    if (st?.ok) {
+      if (st.playing && !wasPlaying) resumeFollow();
+      wasPlaying = !!st.playing;
+    }
+    updatePlayBar();
+    if (!pageReady || !st?.ok) return;
+    if (!subs.length && !docSegments) return;
     let idx = -1;
     for (let i = 0; i < subs.length; i++) {
       if (subs[i].t <= st.currentTime) idx = i;
@@ -2382,6 +3150,9 @@
       activeIdx = idx;
       const subsEl = el("subs");
       if (subsEl) subsEl.innerHTML = subsHtml();
+      if (!docSegments && scene === "listen" && followAllowed()) {
+        scrollBodyToEl(subsEl?.querySelector(".line.active"), { align: "center" });
+      }
     }
     updateDocHighlight(st.currentTime);
   }, 800);
@@ -2450,6 +3221,12 @@
     if (e.target.closest("#accountCard") || e.target.closest("#menuBtn")) return;
     closeMenu();
   });
+  // 点击笔记浮层外收起
+  document.addEventListener("click", (e) => {
+    if (!notePopupId) return;
+    if (e.target.closest("#notePopup") || e.target.closest("mark.doc-mark") || e.target.closest("[data-note-menu]")) return;
+    hideNotePopup();
+  });
 
   // 状态栏出现「未配置 API Key」时整行可点直接去设置
   function syncStatusLinkState() {
@@ -2464,9 +3241,28 @@
   });
 
   // ---------- 初始化 ----------
-  // content script 记完听课（点工具栏图标触发）后通知刷新（面板已打开时）
+  // content script 记完听课（点工具栏图标触发）后通知刷新（面板已打开时）；后台生成任务进度/完成/失败
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg?.type === "KEBAN_REFRESH_PANEL") refresh();
+    const currentKey = lastInfo ? `${lastInfo.bvid}:${lastInfo.cid}` : null;
+    if (msg?.type === "KEBAN_GEN_PROGRESS" && msg.job && msg.job.videoKey === currentKey) {
+      updateJobProgress(msg.job);
+    } else if (msg?.type === "KEBAN_GEN_FAILED" && msg.videoKey === currentKey) {
+      job = msg.job || { videoKey: msg.videoKey, status: "failed", error: "生成失败" };
+      if (!isTypingInPanel()) render();
+    } else if (msg?.type === "KEBAN_GEN_DONE" && msg.videoKey === currentKey) {
+      onGenerationDone(msg.mode);
+    }
+  });
+  document.addEventListener("focusout", () => {
+    if (!pendingGenDone) return;
+    setTimeout(() => {
+      if (!pendingGenDone || isTypingInPanel()) return;
+      pendingGenDone = false;
+      refresh().then(() => {
+        el("status").textContent = pendingGenDoneText;
+      });
+    }, 150);
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
@@ -2501,10 +3297,12 @@
     refreshSyncStatus();
   });
   (async () => {
-    const saved = await chrome.storage.local.get(["keban_scene", "keban_video_subs", "llmKey"]);
+    const saved = await chrome.storage.local.get(["keban_scene", "keban_video_subs", "llmKey", "keban_doc_font"]);
     if (saved.keban_scene === "review") scene = "review";
     if (saved.keban_video_subs === false) videoSubsOn = false;
+    if (["small", "normal", "large"].includes(saved.keban_doc_font)) docFont = saved.keban_doc_font;
     hasApiKey = !!saved.llmKey;
+    applyDocFont();
     await initAccount();
     renderAccount();
     refresh();

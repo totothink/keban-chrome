@@ -276,6 +276,44 @@ test("长视频分块（多批次调用 + 拼接）", async () => {
   );
 });
 
+test("模型只输出部分字幕时按遗漏区间补齐，不再静默丢段", async () => {
+  const orig = win.kebanLLM.chat;
+  const midItems = Array.from({ length: 450 }, (_, i) => ({ t: i * 2, text: `第${i + 1}段测试字幕` }));
+  win.kebanLLM.chat = async (system, user) => {
+    const ids = idsFrom(user);
+    // 模拟输出截断：超过 50 条只写前 30 条，短输入才完整覆盖
+    const sliced = ids.length > 50 ? ids.slice(0, 30) : ids;
+    return JSON.stringify({
+      paragraphs: [{ paragraph_id: "p001", title: "段", content: "内容", source_segment_ids: sliced }],
+      corrections_applied: [],
+      unresolved_items: [],
+      quality_report: {
+        preserves_original_order: true,
+        preserves_arguments: true,
+        preserves_examples: true,
+        contains_external_content: false,
+      },
+    });
+  };
+  try {
+    const doc = await P.generateDocument("测试", midItems, "测试课程");
+    const covered = new Set(doc.segments.flatMap((seg) => seg.source_segment_ids));
+    assert.equal(covered.size, 450, "全部 450 条字幕都被覆盖");
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
+test("遗漏无法补齐时生成失败，不保存残缺文稿", async () => {
+  const orig = win.kebanLLM.chat;
+  win.kebanLLM.chat = async () => "not json";
+  try {
+    await assert.rejects(() => P.generateDocument("测试", items, "测试课程"), /文稿生成不完整/);
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
 test("分集纲要（基于精读文稿 + 课程目录，树结构）", async () => {
   const doc = await P.generateDocument("测试视频", items, COURSE);
   const outline = await P.generateOutline("测试视频", doc.segments, COURSE);
@@ -544,6 +582,25 @@ test("segment_id 按清洗后编号映射回原始字幕行（跳过纯语气词
   assert.equal(applied.items[0].text, "那么");
   assert.equal(applied.items[1].text, "莱茵报上发表");
   assert.equal(applied.records[0].time, 5);
+});
+
+test("字幕行持久 id：删行留缺口后按 id 精确查表，已删除 id 不命中", () => {
+  const items = [
+    { id: "s0001", t: 0, text: "第一句" },
+    { id: "s0003", t: 8, text: "第三句" },
+    { id: "s0004", t: 12, text: "第四句" },
+  ];
+  assert.equal(P.segmentRawIndex(items, "s0003"), 1);
+  assert.equal(P.segmentRawIndex(items, "s0002"), -1);
+  assert.equal(P.segmentIdForRawIndex(items, 1), "s0003");
+  const applied = P.applyModelCorrections(
+    items,
+    [{ source_segment_id: "s0003", original_text: "第三", corrected_text: "第3", source: "model" }],
+    [],
+  );
+  assert.equal(applied.items[1].text, "第3句");
+  assert.equal(applied.records[0].segmentId, "s0003");
+  assert.equal(applied.records[0].time, 8);
 });
 
 test("漏句疑似区间与术语表匹配", () => {

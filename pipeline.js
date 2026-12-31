@@ -3,12 +3,14 @@
 (() => {
   const FILLERS = ["那么", "当然", "就是说", "嗯", "啊", "呃", "对吧", "所以说", "然后"];
   const FILLER_RE = new RegExp("^(?:" + FILLERS.join("|") + ")+");
-  const MAX_CALL_CHARS = 9000; // 阶段1（精读文稿）单次 LLM 调用输入上限（字符），超过则分块多次调用
+  const MAX_CALL_CHARS = 3000; // 阶段1（精读文稿）单次 LLM 调用输入上限（字符）；过大易截断/漏段
   const OUTLINE_MAX_CHARS = 60000; // 阶段2（分集纲要）整篇一次生成的输入上限（ADR 0013 §3.4），超过才分块
-  const OVERLAP_CHARS = 300; // 阶段1分块调用间重叠（字符），保持块间论证连续
   const OVERLAP_PARAGRAPHS = 2; // 阶段2分块重叠段落数
-  const TAIL_COVER_THRESHOLD = 30; // 尾部连续未覆盖 ≥30 条字幕才触发补全（放过片尾/闲谈小尾巴）
-  const P = window.kebanPrompts; // 提示词模板（prompts.js）
+  const FILL_CHUNK_CHARS = 1500; // 遗漏区间补全时单次补调用的输入上限
+  const MAX_FILL_DEPTH = 4; // 补全仍不完整时对半拆分的最大递归深度
+  const TAIL_COVER_THRESHOLD = 30; // 片尾连续未覆盖 <30 条放过（闲谈/片尾小尾巴）；其它任何遗漏都必须补齐
+  const G = typeof window !== "undefined" ? window : globalThis;
+  const P = G.kebanPrompts; // 提示词模板（prompts.js）
 
   // ---------- 字幕清洗：仅去行首语气词（纠错由 LLM 按课程上下文推断，程序不做确定性替换） ----------
   function cleanText(text) {
@@ -56,7 +58,23 @@
 
   // ---------- segment 索引与时间反查：模型只引用 id，时间戳由程序计算 ----------
   function buildSegmentIndex(items) {
-    return items.map((x, i) => ({ id: "s" + String(i + 1).padStart(4, "0"), t: x.t, text: x.text }));
+    // 字幕行自带持久 id（ADR 0021）；删行后允许编号缺口，不再按位置重排；无 id 的旧数据/测试回退顺序编号
+    let max = 0;
+    for (const x of items || []) {
+      const m = /^s(\d+)$/.exec(x?.id || "");
+      if (m) max = Math.max(max, Number(m[1]));
+    }
+    const out = [];
+    for (const x of items || []) {
+      if (!cleanText(x.text)) continue;
+      let id = x.id;
+      if (!id) {
+        max += 1;
+        id = "s" + String(max).padStart(4, "0");
+      }
+      out.push({ id, t: x.t, text: x.text });
+    }
+    return out;
   }
   function resolveTimeRange(ids, index) {
     const hits = index.filter((x) => ids.includes(x.id));
@@ -67,7 +85,26 @@
     return items.map((x) => `[${x.id}] ${x.text}`).join("\n");
   }
 
-  // ---------- 语义分块（保留：停顿 4s 切分 + 3000 字上限；分块调用由 groupBatches 处理） ----------
+  // 按字符上限顺序切分，保持字幕顺序
+  function splitItemsByChars(items, limit) {
+    const out = [];
+    let cur = [],
+      chars = 0;
+    for (const x of items) {
+      const len = x.text.length;
+      if (cur.length && chars + len > limit) {
+        out.push(cur);
+        cur = [];
+        chars = 0;
+      }
+      cur.push(x);
+      chars += len;
+    }
+    if (cur.length) out.push(cur);
+    return out;
+  }
+
+  // ---------- 语义分块（停顿 4s 切分 + 3000 字上限；分块调用由 groupBatches 处理） ----------
   function chunk(items) {
     const blocks = [];
     let cur = [items[0]];
@@ -83,18 +120,14 @@
     const out = [];
     for (const b of blocks) {
       const chars = b.reduce((s, x) => s + x.text.length, 0);
-      if (chars <= 3000 || b.length <= 1) {
-        out.push(b);
-        continue;
-      }
-      const per = Math.ceil(b.length / 2);
-      for (let i = 0; i < b.length; i += per) out.push(b.slice(i, i + per));
+      if (chars <= 3000 || b.length <= 1) out.push(b);
+      else out.push(...splitItemsByChars(b, 3000));
     }
     return out;
   }
 
-  // 分块批次：按字符上限合并，组间重叠上一组尾部（保证块边界论证连续）
-  function groupBatches(blocks, limit, overlapChars) {
+  // 分块批次：按字符上限合并；批次之间不重叠，避免同一条字幕在两个批次里重复成段
+  function groupBatches(blocks, limit) {
     const batches = [];
     let cur = [],
       curChars = 0;
@@ -102,14 +135,8 @@
       const chars = b.reduce((s, x) => s + x.text.length, 0);
       if (cur.length && curChars + chars > limit) {
         batches.push(cur);
-        const tail = [];
-        let tailChars = 0;
-        for (let i = cur.length - 1; i >= 0 && tailChars < overlapChars; i--) {
-          tail.unshift(cur[i]);
-          tailChars += cur[i].text.length;
-        }
-        cur = [...tail];
-        curChars = tailChars;
+        cur = [];
+        curChars = 0;
       }
       cur.push(...b);
       curChars += chars;
@@ -124,12 +151,12 @@
   async function chatJson(system, user, extraHint) {
     let json;
     try {
-      json = window.kebanLLM.extractJson(await window.kebanLLM.chat(system, user));
+      json = G.kebanLLM.extractJson(await G.kebanLLM.chat(system, user));
     } catch {
       const hint =
         (extraHint ? extraHint + "；" : "") +
         "上一轮输出 JSON 无法解析（格式错误或截断），请重新输出合法完整的 JSON：确保属性名后冒号、逗号正确，内容保持紧凑，不要省略任何引用";
-      json = window.kebanLLM.extractJson(await window.kebanLLM.chat(system, user + "\n\n" + hint));
+      json = G.kebanLLM.extractJson(await G.kebanLLM.chat(system, user + "\n\n" + hint));
     }
     return json;
   }
@@ -175,16 +202,22 @@
     return { ok: true, paragraphs: good };
   }
 
-  // 批次末尾未被任何段落引用的字幕（模型常因输出预算漏掉尾部）；低于阈值的片尾小尾巴不补全
-  function tailUncovered(paragraphs, batch) {
+  // 批次内未被任何段落引用的字幕，按连续区间返回（中段漏段、尾部缺失都能发现）
+  function uncoveredRuns(batch, paragraphs) {
     const covered = new Set();
-    for (const p of paragraphs) for (const id of p.source_segment_ids) covered.add(id);
-    const tail = [];
-    for (let i = batch.length - 1; i >= 0; i--) {
-      if (covered.has(batch[i].id)) break;
-      tail.unshift(batch[i]);
+    for (const p of paragraphs) for (const id of p.source_segment_ids || []) covered.add(id);
+    const runs = [];
+    let cur = [];
+    for (const it of batch) {
+      if (covered.has(it.id)) {
+        if (cur.length) {
+          runs.push(cur);
+          cur = [];
+        }
+      } else cur.push(it);
     }
-    return tail.length >= TAIL_COVER_THRESHOLD ? tail : [];
+    if (cur.length) runs.push(cur);
+    return runs;
   }
 
   async function generateDocument(videoTitle, items, courseTitle, options = {}) {
@@ -194,56 +227,99 @@
     const rejected = options.rejectedCorrections || [];
     const glossary = options.glossary || [];
     const totalChars = index.reduce((s, x) => s + x.text.length, 0);
-    const batches = totalChars <= MAX_CALL_CHARS ? [index] : groupBatches(chunk(index), MAX_CALL_CHARS, OVERLAP_CHARS);
-    // 每批：LLM 生成 → 引用校验（失败重试一次）→ 尾部补全 → 收集
+    const batches = totalChars <= MAX_CALL_CHARS ? [index] : groupBatches(chunk(index), MAX_CALL_CHARS);
+    const onProgress = typeof options.onProgress === "function" ? options.onProgress : null;
+    if (onProgress) onProgress({ done: 0, total: batches.length });
     const results = [];
-    for (const batch of batches) {
-      let json = await callDocLLM(videoTitle, courseTitle, batch, "", rejected, glossary);
+
+    const callValidated = async (batch, hint) => {
+      let json = await callDocLLM(videoTitle, courseTitle, batch, hint, rejected, glossary);
       let v = validateParagraphs(json, index, false);
       if (!v.ok) {
-        json = await callDocLLM(
-          videoTitle,
-          courseTitle,
-          batch,
-          `上一轮有 ${v.badCount} 个段落的 source_segment_ids 为空，请为每段关联真实存在的 segment_id 后重新输出完整 JSON`,
-          rejected,
-          glossary,
-        );
+        const retryHint = `${hint ? hint + "；" : ""}上一轮有 ${v.badCount} 个段落的 source_segment_ids 为空，请为每段关联真实存在的 segment_id 后重新输出完整 JSON`;
+        json = await callDocLLM(videoTitle, courseTitle, batch, retryHint, rejected, glossary);
         v = validateParagraphs(json, index, true);
       }
-      // 尾部覆盖补全：仅以遗漏的字幕单独生成一次，避免模型再次省略；失败不阻断主结果
-      const tail = tailUncovered(v.paragraphs, batch);
-      if (tail.length) {
+      return { paragraphs: v.paragraphs, json };
+    };
+
+    const isOutputFailure = (e) =>
+      /JSON 解析失败|LLM 输出未包含 JSON|LLM 输出格式异常|段落引用校验失败/.test(String(e?.message || e));
+
+    const gapHint = (run, kind) => {
+      const range = run.length > 1 ? `${run[0].id}–${run[run.length - 1].id}` : run[0].id;
+      const where = kind === "tail" ? "该批末尾" : "以下";
+      return `上一轮文稿遗漏了${where} ${run.length} 条字幕（${range}），请只根据这些字幕生成对应的精读文稿段落，并输出完整 JSON`;
+    };
+
+    // 模型输出截断/只写了一部分时：对遗漏字幕单独补生成；仍不完整就对半拆分递归
+    const fill = async (run, kind, depth) => {
+      if (!run.length) return;
+      let pending = run;
+      let tries = run.length <= 2 ? 2 : 1;
+      while (pending.length && tries > 0) {
+        tries--;
+        let res = null;
         try {
-          const tailJson = await callDocLLM(
-            videoTitle,
-            courseTitle,
-            tail,
-            `上一轮文稿遗漏了该批末尾 ${tail.length} 条字幕（${tail[0].id}–${tail[tail.length - 1].id}），请只根据这些字幕生成对应的精读文稿段落，并输出完整 JSON`,
-            rejected,
-            glossary,
-          );
-          const tv = validateParagraphs(tailJson, index, true);
-          if (tv.ok && tv.paragraphs.length) {
-            v.paragraphs = [...v.paragraphs, ...tv.paragraphs];
-            json.paragraphs = v.paragraphs;
-            json.corrections_applied = [...(json.corrections_applied || []), ...(tailJson.corrections_applied || [])];
-            json.unresolved_items = [...(json.unresolved_items || []), ...(tailJson.unresolved_items || [])];
-            if (tailJson.quality_report) {
-              const a = json.quality_report || {};
-              json.quality_report = {
-                preserves_original_order: a.preserves_original_order !== false && tailJson.quality_report.preserves_original_order !== false,
-                preserves_arguments: a.preserves_arguments !== false && tailJson.quality_report.preserves_arguments !== false,
-                preserves_examples: a.preserves_examples !== false && tailJson.quality_report.preserves_examples !== false,
-                contains_external_content: !!(a.contains_external_content || tailJson.quality_report.contains_external_content),
-              };
-            }
-          }
-        } catch {
-          // 补全失败保留已有结果
+          res = await callValidated(pending, gapHint(pending, kind));
+        } catch (e) {
+          if (!isOutputFailure(e)) throw e;
+        }
+        if (res) {
+          results.push(res);
+          const left = uncoveredRuns(pending, res.paragraphs);
+          if (!left.length) return;
+          pending = left.flat();
+        }
+        if (!pending.length) return;
+        if (tries > 0) continue;
+        if (depth >= MAX_FILL_DEPTH || pending.length <= 1) return;
+        const half = Math.ceil(pending.length / 2);
+        await fill(pending.slice(0, half), kind, depth + 1);
+        await fill(pending.slice(half), kind, depth + 1);
+        return;
+      }
+    };
+
+    const fillRun = async (run, kind) => {
+      for (const piece of splitItemsByChars(run, FILL_CHUNK_CHARS)) await fill(piece, kind, 0);
+    };
+
+    for (let bi = 0; bi < batches.length; bi++) {
+      const batch = batches[bi];
+      const isLastBatch = bi === batches.length - 1;
+      let res = null;
+      try {
+        res = await callValidated(batch, "");
+      } catch (e) {
+        if (!isOutputFailure(e)) throw e;
+      }
+      if (!res) {
+        await fillRun(batch, "mid");
+      } else {
+        results.push(res);
+        const runs = uncoveredRuns(batch, res.paragraphs);
+        for (const run of runs) {
+          const isSuffix = run[run.length - 1].id === batch[batch.length - 1].id;
+          if (isLastBatch && isSuffix && run.length < TAIL_COVER_THRESHOLD) continue;
+          await fillRun(run, isSuffix ? "tail" : "mid");
         }
       }
-      results.push({ paragraphs: v.paragraphs, json });
+      if (onProgress) onProgress({ done: bi + 1, total: batches.length });
+    }
+
+    // 完整性校验：除片尾小尾巴外不允许有字幕未被任何段落引用，避免静默保存残缺文稿
+    const covered = new Set();
+    for (const r of results) for (const p of r.paragraphs) for (const id of p.source_segment_ids) covered.add(id);
+    const missing = index.filter((x) => !covered.has(x.id));
+    if (missing.length) {
+      let tailLen = 0;
+      for (let i = index.length - 1; i >= 0 && !covered.has(index[i].id); i--) tailLen++;
+      if (!(missing.length === tailLen && tailLen < TAIL_COVER_THRESHOLD)) {
+        throw new Error(
+          `文稿生成不完整：仍有 ${missing.length} 条字幕未被整理（${missing[0].id}–${missing[missing.length - 1].id}），请重试`,
+        );
+      }
     }
     // 合并：段落重编号、纠错只收 high、medium/low 转 unresolved、quality_report 逐项合并
     const validSet = new Set(index.map((x) => x.id));
@@ -562,14 +638,17 @@
     const glossary = options.glossary || [];
     const ctx = { catalog: options.catalog, currentBvid: options.currentBvid, currentCid: options.currentCid };
     const totalChars = JSON.stringify(article).length;
+    const onProgress = typeof options.onProgress === "function" ? options.onProgress : null;
 
     if (totalChars <= OUTLINE_MAX_CHARS) {
+      if (onProgress) onProgress({ done: 0, total: 1 });
       let raw = await callOutlineLLM(videoTitle, courseTitle, article, "", glossary, ctx);
       let res = normalizeOutline(raw, article);
       if (res.problems.length) {
         raw = await callOutlineLLM(videoTitle, courseTitle, article, outlineRetryHint(res.problems), glossary, ctx);
         res = normalizeOutline(raw, article);
       }
+      if (onProgress) onProgress({ done: 1, total: 1 });
       return renumberOutline(res.outline);
     }
 
@@ -590,7 +669,9 @@
     if (group.length) groups.push(group);
     for (let i = 1; i < groups.length; i++) groups[i] = [...groups[i - 1].slice(-OVERLAP_PARAGRAPHS), ...groups[i]];
     const merged = [];
-    for (const g of groups) {
+    if (onProgress) onProgress({ done: 0, total: groups.length });
+    for (let gi = 0; gi < groups.length; gi++) {
+      const g = groups[gi];
       const ids = g.map((p) => p.paragraph_id);
       let raw = await callOutlineLLM(videoTitle, courseTitle, g, "", glossary, ctx);
       let res = normalizeOutline(raw, article, ids);
@@ -599,21 +680,22 @@
         res = normalizeOutline(raw, article, ids);
       }
       merged.push(res.outline);
+      if (onProgress) onProgress({ done: gi + 1, total: groups.length });
     }
     return renumberOutline(merged.reduce(mergeOutlines));
   }
 
   // ---------- 纠错落到字幕层：校验原文命中、生成 before/after 账本、支持撤销重建 ----------
-  function segmentIndexFromId(id) {
-    const m = /^s(\d+)$/.exec(id || "");
-    return m ? Number(m[1]) - 1 : -1;
-  }
-
-  // segment_id 基于清洗后字幕编号（跳过纯语气词行），返回在原始字幕数组中的下标
+  // 按字幕行自带的持久 id 查下标（已删除的 id 不命中）；无 id 的旧数据/测试回退为按非空行顺序推算
   function segmentRawIndex(items, id) {
+    if (!id || !Array.isArray(items)) return -1;
+    if (items.some((x) => x && x.id)) {
+      const hit = items.findIndex((x) => x && x.id === id);
+      return hit >= 0 && cleanText(items[hit].text || "") ? hit : -1;
+    }
     let n = 0;
     for (let i = 0; i < items.length; i++) {
-      if (!cleanText(items[i].text)) continue;
+      if (!cleanText(items[i].text || "")) continue;
       n++;
       if ("s" + String(n).padStart(4, "0") === id) return i;
     }
@@ -622,10 +704,12 @@
 
   function segmentIdForRawIndex(items, rawIndex) {
     if (rawIndex < 0 || rawIndex >= items.length) return null;
-    if (!cleanText(items[rawIndex].text)) return null;
+    const x = items[rawIndex];
+    if (!cleanText(x.text || "")) return null;
+    if (x.id && /^s\d+$/.test(x.id)) return x.id;
     let n = 0;
     for (let i = 0; i <= rawIndex; i++) {
-      if (cleanText(items[i].text)) n++;
+      if (cleanText(items[i].text || "")) n++;
     }
     return "s" + String(n).padStart(4, "0");
   }
@@ -788,7 +872,7 @@
     return items;
   }
 
-  window.kebanPipeline = {
+  G.kebanPipeline = {
     cleanText,
     reflowParagraphs,
     chunk,
@@ -797,7 +881,6 @@
     resolveTimeRange,
     generateDocument,
     generateOutline,
-    segmentIndexFromId,
     segmentRawIndex,
     segmentIdForRawIndex,
     detectMissingIntervals,

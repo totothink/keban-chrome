@@ -114,5 +114,5 @@
  "unresolved": [{"paragraph_ids": ["p00001"], "kind": "structure|attribution|concept|other", "text": "...", "reason": "..."}]
 }`;
 
-  window.kebanPrompts = { PROMPT_VERSION, CORE, DOC_SYSTEM, OUTLINE_SYSTEM };
+  (typeof window !== "undefined" ? window : globalThis).kebanPrompts = { PROMPT_VERSION, CORE, DOC_SYSTEM, OUTLINE_SYSTEM };
 })();

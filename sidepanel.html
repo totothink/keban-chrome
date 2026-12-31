@@ -519,6 +519,34 @@
         color: #b25e09;
         margin-bottom: 6px;
       }
+      .fold-toggle {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        width: 100%;
+        padding: 0;
+        border: none;
+        background: none;
+        font: inherit;
+        font-weight: 600;
+        color: inherit;
+        text-align: left;
+        cursor: pointer;
+      }
+      .fold-toggle.corr-head,
+      .fold-toggle.outline-unresolved-head {
+        margin-bottom: 0;
+      }
+      .fold-arrow {
+        flex: none;
+        color: #9499a0;
+        font-size: 10px;
+        font-weight: 400;
+      }
+      .fold-body {
+        margin-top: 6px;
+      }
       .corr-item {
         padding: 6px 0;
         border-top: 1px dashed #f1dfc4;
@@ -992,6 +1020,445 @@
         text-align: center;
         padding: 16px 0;
       }
+      .note-item {
+        padding: 8px 0;
+        border-top: 1px solid #f0f0f2;
+        font-size: 12px;
+      }
+      .note-item:first-of-type {
+        border-top: none;
+      }
+      .note-head {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .note-badge {
+        font-size: 10px;
+        border-radius: 4px;
+        padding: 0 5px;
+        line-height: 1.6;
+      }
+      .note-badge.question,
+      .note-para-marks .question {
+        color: #1d4ed8;
+        background: #eaf2ff;
+      }
+      .note-badge.keypoint,
+      .note-para-marks .keypoint {
+        color: #b25e00;
+        background: #fff4e5;
+      }
+      .note-badge.thought,
+      .note-para-marks .thought {
+        color: #0f766e;
+        background: #e7f6f3;
+      }
+      .note-time {
+        border: none;
+        background: none;
+        color: #257de0;
+        font-size: 11px;
+        cursor: pointer;
+        padding: 0;
+        font-variant-numeric: tabular-nums;
+      }
+      .note-para {
+        color: #9499a0;
+        font-size: 11px;
+      }
+      .note-quote {
+        margin-top: 3px;
+        color: #374151;
+        line-height: 1.6;
+        border-left: 2px solid #e5e6e8;
+        padding-left: 6px;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .note-text {
+        margin-top: 3px;
+        color: #1a1a1d;
+        line-height: 1.6;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .note-item.resolved .note-quote,
+      .note-item.resolved .note-text {
+        opacity: 0.5;
+      }
+      .note-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 4px;
+      }
+      .note-actions button {
+        border: none;
+        background: none;
+        color: #257de0;
+        font-size: 11px;
+        cursor: pointer;
+        padding: 0;
+      }
+      .note-actions button.note-del {
+        color: #c02a46;
+      }
+      .note-muted {
+        color: #9499a0;
+        font-size: 11px;
+      }
+      .note-edit-row {
+        margin-top: 5px;
+        display: flex;
+        gap: 6px;
+      }
+      .note-edit-row textarea {
+        flex: 1;
+        font: inherit;
+        font-size: 12px;
+        border: 1px solid #e5e6e8;
+        border-radius: 6px;
+        padding: 5px 7px;
+        resize: vertical;
+        min-height: 44px;
+      }
+      .note-para-marks {
+        display: inline-flex;
+        gap: 4px;
+        margin-left: 4px;
+        font-size: 10px;
+        font-weight: 400;
+      }
+      .note-para-marks span {
+        padding: 0 4px;
+        border-radius: 4px;
+      }
+      .doc-body mark.doc-mark {
+        color: inherit;
+        background: transparent;
+        padding: 0 1px;
+        border-radius: 2px;
+      }
+      .doc-body mark.doc-mark.keypoint {
+        background: #ffe58a;
+      }
+      .doc-body mark.doc-mark.question {
+        text-decoration: underline wavy #3b82f6;
+        text-decoration-thickness: 1.5px;
+        text-underline-offset: 3px;
+      }
+      .doc-body mark.doc-mark.thought {
+        text-decoration: underline wavy #14b8a6;
+        text-decoration-thickness: 1.5px;
+        text-underline-offset: 3px;
+      }
+      .note-composer {
+        position: fixed;
+        z-index: 75;
+        width: 240px;
+        background: #fff;
+        border: 1px solid #e5e6e8;
+        border-radius: 8px;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+        padding: 8px;
+      }
+      .note-composer-title {
+        font-size: 11px;
+        color: #6b7280;
+        margin-bottom: 4px;
+      }
+      .note-composer textarea {
+        width: 100%;
+        font: inherit;
+        font-size: 12px;
+        border: 1px solid #e5e6e8;
+        border-radius: 6px;
+        padding: 5px 7px;
+        resize: vertical;
+        min-height: 46px;
+      }
+      .note-composer-actions {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        justify-content: flex-end;
+        margin-top: 6px;
+      }
+      .note-composer-actions .note-composer-save {
+        background: #257de0;
+        color: #fff;
+      }
+      .note-popup {
+        position: fixed;
+        z-index: 76;
+        width: 240px;
+        background: #fff;
+        border: 1px solid #e5e6e8;
+        border-radius: 8px;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+        padding: 8px 10px;
+        font-size: 12px;
+      }
+      .note-popup-head {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-bottom: 4px;
+      }
+      .note-popup-x {
+        margin-left: auto;
+        border: none;
+        background: none;
+        color: #9499a0;
+        cursor: pointer;
+        font-size: 14px;
+        line-height: 1;
+        padding: 0 2px;
+      }
+      .note-popup-actions {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-top: 6px;
+      }
+      .note-popup-actions button {
+        border: none;
+        background: none;
+        font-size: 11px;
+        cursor: pointer;
+        padding: 0;
+        color: #257de0;
+      }
+      .note-popup-actions .note-popup-del {
+        color: #c02a46;
+      }
+      .note-popup textarea {
+        width: 100%;
+        font: inherit;
+        font-size: 12px;
+        border: 1px solid #e5e6e8;
+        border-radius: 6px;
+        padding: 5px 7px;
+        resize: vertical;
+        min-height: 44px;
+        margin-top: 4px;
+      }
+      .note-empty-text {
+        color: #9499a0;
+      }
+      body.doc-font-small .doc-body {
+        font-size: 12px;
+      }
+      body.doc-font-large .doc-body {
+        font-size: 15px;
+        line-height: 1.8;
+      }
+      .follow-back {
+        position: fixed;
+        left: 50%;
+        bottom: 14px;
+        transform: translateX(-50%);
+        z-index: 65;
+        padding: 5px 12px;
+        border-radius: 999px;
+        border: 1px solid #d5e6fb;
+        background: #eaf3fd;
+        color: #257de0;
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+        white-space: nowrap;
+      }
+      .play-bar {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 12px 6px;
+      }
+      .play-btn {
+        flex: none;
+        font-size: 11px;
+        color: #4b5563;
+        background: #f6f7f8;
+        border: 1px solid #eef0f2;
+        border-radius: 6px;
+        padding: 3px 8px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .play-btn:hover {
+        border-color: #bcd9fb;
+        color: #257de0;
+      }
+      .play-btn.main {
+        color: #257de0;
+        background: #eaf3fd;
+        border-color: #d5e6fb;
+        font-weight: 600;
+      }
+      .play-time {
+        margin-left: auto;
+        font-size: 11px;
+        color: #9499a0;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .shot-grid {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 8px;
+      }
+      .shot-item {
+        position: relative;
+        border: 1px solid #e5e6e8;
+        border-radius: 6px;
+        overflow: hidden;
+        padding: 0;
+        background: #000;
+        cursor: pointer;
+        display: block;
+        width: 100%;
+        aspect-ratio: 16 / 9;
+      }
+      .shot-item img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+      }
+      .shot-time {
+        position: absolute;
+        left: 4px;
+        bottom: 4px;
+        font-size: 10px;
+        color: #fff;
+        background: rgba(0, 0, 0, 0.55);
+        border-radius: 4px;
+        padding: 0 4px;
+        font-variant-numeric: tabular-nums;
+      }
+      .shot-view-mask {
+        position: fixed;
+        inset: 0;
+        z-index: 85;
+        background: rgba(20, 22, 26, 0.55);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+      }
+      .shot-view-box {
+        width: 100%;
+        max-width: 380px;
+        background: #fff;
+        border-radius: 10px;
+        overflow: hidden;
+        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
+      }
+      .shot-view-box img {
+        display: block;
+        width: 100%;
+        max-height: 60vh;
+        object-fit: contain;
+        background: #000;
+      }
+      .shot-view-meta {
+        font-size: 12px;
+        color: #6b7280;
+        padding: 8px 12px 0;
+      }
+      .shot-view-actions {
+        display: flex;
+        gap: 8px;
+        justify-content: flex-end;
+        padding: 10px 12px 12px;
+      }
+      .shot-view-actions .shot-view-del {
+        margin-right: auto;
+        color: #c02a46;
+        background: #fdecef;
+      }
+      .job-progress {
+        padding: 4px 0 2px;
+      }
+      .job-row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 13px;
+        font-weight: 600;
+        margin-bottom: 6px;
+      }
+      .job-pct {
+        color: #257de0;
+        font-size: 12px;
+        font-weight: 400;
+        font-variant-numeric: tabular-nums;
+      }
+      .gen-bar {
+        display: block;
+        height: 6px;
+        border-radius: 3px;
+        background: #eef0f2;
+        overflow: hidden;
+      }
+      .gen-bar > i {
+        display: block;
+        height: 100%;
+        background: #257de0;
+        border-radius: 3px;
+        transition: width 0.3s;
+      }
+      .job-step {
+        font-size: 11px;
+        color: #9499a0;
+        margin-top: 6px;
+        line-height: 1.6;
+      }
+      .job-note {
+        margin-top: 8px;
+        padding: 6px 8px;
+        font-size: 11px;
+        color: #8a5a00;
+        background: #fff8e6;
+        border: 1px solid #f0e0b8;
+        border-radius: 6px;
+        line-height: 1.55;
+      }
+      .job-actions {
+        margin-top: 8px;
+      }
+      .job-banner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        font-size: 11px;
+        color: #8a5a00;
+        background: #fff8e6;
+        border: 1px solid #f0e0b8;
+        border-radius: 6px;
+        padding: 5px 8px;
+        margin-bottom: 8px;
+      }
+      .job-banner-title {
+        font-weight: 600;
+      }
+      .job-banner-bar {
+        flex-basis: 100%;
+        height: 4px;
+      }
+      .job-banner.failed {
+        color: #c02a46;
+        background: #fdecef;
+        border-color: #f5c2cc;
+        justify-content: space-between;
+      }
     </style>
   </head>
   <body>
@@ -1120,8 +1587,58 @@
       </div>
     </div>
     <div id="docSelBar" style="position: fixed; display: none; z-index: 70; gap: 6px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18); border-radius: 8px; background: #fff; padding: 3px">
-      <button id="docSelEdit" class="btn" type="button">改文稿</button>
-      <button id="docSelSub" class="btn" type="button">改字幕原文</button>
+      <button id="docSelKeypoint" class="btn" type="button">★ 重点</button>
+      <button id="docSelQuestion" class="btn" type="button">? 疑问</button>
+      <button id="docSelThought" class="btn" type="button">想法</button>
+      <button id="docSelEdit" class="btn" type="button">编辑</button>
+    </div>
+    <div class="note-composer" id="noteComposer" style="display: none">
+      <div class="note-composer-title" id="noteComposerTitle"></div>
+      <textarea id="noteComposerInput" rows="2" placeholder="补一句（可选）"></textarea>
+      <div class="note-composer-actions">
+        <button class="btn" id="noteComposerSkip" type="button">跳过</button>
+        <button class="btn note-composer-save" id="noteComposerSave" type="button">保存</button>
+      </div>
+    </div>
+    <div class="shot-view-mask" id="shotView" style="display: none">
+      <div class="shot-view-box">
+        <img id="shotViewImg" alt="" />
+        <div class="shot-view-meta" id="shotViewMeta"></div>
+        <div class="shot-view-actions">
+          <button class="btn shot-view-del" id="shotViewDel" type="button">删除</button>
+          <button class="btn" id="shotViewSeek" type="button">跳回视频</button>
+          <button class="btn" id="shotViewClose" type="button">关闭</button>
+        </div>
+      </div>
+    </div>
+    <div class="note-popup" id="notePopup" style="display: none">
+      <div class="note-popup-head">
+        <span class="note-badge" id="notePopupBadge"></span>
+        <button class="note-time" id="notePopupTime" type="button"></button>
+        <button class="note-popup-x" id="notePopupClose" type="button">×</button>
+      </div>
+      <div class="note-quote" id="notePopupQuote"></div>
+      <div class="note-text" id="notePopupText"></div>
+      <div id="notePopupEditBox" style="display: none">
+        <textarea id="notePopupInput" rows="2"></textarea>
+        <div class="note-popup-actions">
+          <button class="note-popup-del" id="notePopupCancelEdit" type="button">取消</button>
+          <button class="note-composer-save" id="notePopupSave" type="button" style="background: #257de0; color: #fff; padding: 3px 10px; border-radius: 6px">保存</button>
+        </div>
+      </div>
+      <div class="note-popup-actions" id="notePopupActions">
+        <button class="note-popup-del" id="notePopupDel" type="button">删除</button>
+        <button id="notePopupResolve" type="button" style="display: none"></button>
+        <button id="notePopupEditBtn" type="button"></button>
+      </div>
+    </div>
+    <div class="play-bar" id="playBar" style="display: none">
+      <button class="play-btn main" id="playToggle" type="button">▶ 继续</button>
+      <button class="play-btn" id="playBack5" type="button">↺ 5s</button>
+      <button class="play-btn" id="playReplay" type="button">重听本段</button>
+      <button class="play-btn" id="playRate" type="button">1.0x</button>
+      <button class="play-btn" id="playShot" type="button">截屏</button>
+      <span class="play-time" id="playTime">--:-- / --:--</span>
     </div>
     <div class="scene-bar" id="sceneBar">
       <div class="scene-seg" id="sceneSeg">
@@ -1133,6 +1650,7 @@
       </button>
     </div>
     <div class="body" id="body"></div>
+    <button class="follow-back" id="followBack" type="button" style="display: none">回到当前段落</button>
     <script src="bili.js"></script>
     <script src="sidepanel.js"></script>
   </body>

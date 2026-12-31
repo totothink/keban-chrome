@@ -22,6 +22,7 @@ const files = [
   'llm.js',
   'pipeline.js',
   'prompts.js',
+  'generation-core.js',
   'sidepanel.html',
   'sidepanel.js',
   'library.html',

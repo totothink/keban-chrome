@@ -103,5 +103,5 @@
     return inStr ? null : stack.reverse().join("");
   }
 
-  window.kebanLLM = { getConfig, chat, extractJson };
+  (typeof window !== "undefined" ? window : globalThis).kebanLLM = { getConfig, chat, extractJson };
 })();
