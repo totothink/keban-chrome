@@ -37,16 +37,22 @@ function parseArticle(user) {
 }
 const docFixture = (user, retry) => {
   const ids = idsFrom(user);
-  const base = {
-    paragraphs: [
-      {
-        paragraph_id: "p001",
-        title: "测试段落一",
-        content: firstItemText(user) || "内容一。",
-        source_segment_ids: ids.slice(0, 2),
-      },
-      { paragraph_id: "p002", title: "测试段落二", content: "内容二。", source_segment_ids: ids.slice(2) },
-    ],
+  const paragraphs = [
+    {
+      paragraph_id: "p001",
+      title: "测试段落一",
+      content: firstItemText(user) || "内容一。",
+      source_segment_ids: ids.slice(0, 2),
+    },
+    { paragraph_id: "p002", title: "测试段落二", content: "内容二。", source_segment_ids: ids.slice(2) },
+  ];
+  if (!retry)
+    paragraphs.push({ paragraph_id: "p003", title: "空引用段", content: "应被重试。", source_segment_ids: [] });
+  return JSON.stringify({ paragraphs });
+};
+const extractFixture = (user) => {
+  const ids = idsFrom(user);
+  return JSON.stringify({
     corrections_applied: [
       {
         source_segment_id: ids[0],
@@ -66,16 +72,8 @@ const docFixture = (user, retry) => {
       },
     ],
     unresolved_items: [{ source_segment_ids: [ids[1]], original_text: "低置信词", confidence: "low", reason: "测试" }],
-    quality_report: {
-      preserves_original_order: true,
-      preserves_arguments: true,
-      preserves_examples: true,
-      contains_external_content: false,
-    },
-  };
-  if (!retry)
-    base.paragraphs.push({ paragraph_id: "p003", title: "空引用段", content: "应被重试。", source_segment_ids: [] });
-  return JSON.stringify(base);
+    discipline_context: [],
+  });
 };
 const outlineFixture = (user, retry) => {
   const article = parseArticle(user);
@@ -139,6 +137,7 @@ win.kebanLLM.chat = REAL
   : async (system, user) => {
       const retry = user.includes("重新输出完整 JSON") || user.includes("无效 paragraph_id");
       if (system.includes("任务：生成精读文稿")) return docFixture(user, retry);
+      if (system.includes("任务：字幕纠错与术语提取")) return extractFixture(user);
       if (system.includes("任务：生成分集纲要")) return outlineFixture(user, retry);
       throw new Error("stub: 未知任务");
     };
@@ -196,7 +195,7 @@ test("精读文稿尾部补全（模型漏掉末尾字幕时单独补生成）",
   const tailItems = Array.from({ length: 120 }, (_, i) => ({ t: i * 2, text: "测试句子" + i }));
   win.kebanLLM.chat = async (system, user) => {
     const ids = idsFrom(user);
-    if (user.includes("遗漏了该批末尾")) {
+    if (user.includes("遗漏了以下")) {
       return JSON.stringify({
         paragraphs: [{ paragraph_id: "p999", title: "尾部段", content: "尾部内容", source_segment_ids: ids }],
         corrections_applied: [],
@@ -240,7 +239,7 @@ test("片尾小尾巴不触发尾部补全", async () => {
   const smallItems = Array.from({ length: 100 }, (_, i) => ({ t: i * 2, text: "测试句子" + i }));
   win.kebanLLM.chat = async (system, user) => {
     const ids = idsFrom(user);
-    if (user.includes("遗漏了该批末尾")) {
+    if (user.includes("遗漏了以下")) {
       throw new Error("stub: 不应触发补全调用");
     }
     return JSON.stringify({
@@ -304,11 +303,353 @@ test("模型只输出部分字幕时按遗漏区间补齐，不再静默丢段",
   }
 });
 
-test("遗漏无法补齐时生成失败，不保存残缺文稿", async () => {
+test("中段遗漏补全后段落按字幕顺序排列，不跳到后段再回补", async () => {
   const orig = win.kebanLLM.chat;
-  win.kebanLLM.chat = async () => "not json";
+  const midItems = Array.from({ length: 300 }, (_, i) => ({ t: i * 2, text: `第${i + 1}段测试字幕内容` }));
+  win.kebanLLM.chat = async (system, user) => {
+    const ids = idsFrom(user);
+    const third = Math.floor(ids.length / 3);
+    const paragraphs = user.includes("遗漏了")
+      ? [{ paragraph_id: "p001", title: "补全段", content: "补全内容", source_segment_ids: ids }]
+      : ids.length > 100
+        ? [
+            { paragraph_id: "p001", title: "前段", content: "前段内容", source_segment_ids: ids.slice(0, third) },
+            { paragraph_id: "p002", title: "后段", content: "后段内容", source_segment_ids: ids.slice(2 * third) },
+          ]
+        : [{ paragraph_id: "p001", title: "整段", content: "整段内容", source_segment_ids: ids }];
+    return JSON.stringify({
+      paragraphs,
+      corrections_applied: [],
+      unresolved_items: [],
+      quality_report: {
+        preserves_original_order: true,
+        preserves_arguments: true,
+        preserves_examples: true,
+        contains_external_content: false,
+      },
+    });
+  };
   try {
-    await assert.rejects(() => P.generateDocument("测试", items, "测试课程"), /文稿生成不完整/);
+    const doc = await P.generateDocument("测试", midItems, "测试课程");
+    const covered = new Set(doc.segments.flatMap((seg) => seg.source_segment_ids));
+    assert.equal(covered.size, 300, "全部 300 条字幕都被覆盖");
+    for (let i = 1; i < doc.segments.length; i++) {
+      assert.ok(doc.segments[i].start >= doc.segments[i - 1].end, `第 ${i + 1} 段时间不早于前一段结束`);
+    }
+    assert.ok(
+      doc.segments.some((s) => s.title === "补全段"),
+      "存在中段补全段落",
+    );
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
+test("模型声明略过的非讲授短句不算遗漏，不生成兜底段", async () => {
+  const orig = win.kebanLLM.chat;
+  win.kebanLLM.chat = async (system, user) => {
+    if (system.includes("任务：字幕纠错与术语提取")) {
+      return JSON.stringify({ corrections_applied: [], unresolved_items: [], discipline_context: [] });
+    }
+    if (user.includes("遗漏了")) throw new Error("stub: 不应触发补全");
+    const ids = idsFrom(user);
+    const skip = ids[4];
+    return JSON.stringify({
+      paragraphs: [{ title: "正文段", content: "内容。", source_segment_ids: ids.filter((id) => id !== skip) }],
+      skipped_segment_ids: [skip],
+    });
+  };
+  try {
+    const src = Array.from({ length: 20 }, (_, i) => ({
+      id: "s" + String(i + 1).padStart(4, "0"),
+      t: i * 2,
+      text: `第${i + 1}句字幕`,
+    }));
+    const doc = await P.generateDocument("测试", src, "测试课程");
+    assert.equal(doc.segments.length, 1);
+    assert.equal(doc.segments[0].fallback, undefined, "不生成兜底段");
+    assert.ok(!doc.segments[0].source_segment_ids.includes("s0005"), "略过字幕不进段落");
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
+test("略过声明超出短句限制不被接受，仍兜底保住内容", async () => {
+  const orig = win.kebanLLM.chat;
+  const longText = "字".repeat(70);
+  const src = Array.from({ length: 20 }, (_, i) => ({
+    id: "s" + String(i + 1).padStart(4, "0"),
+    t: i * 2,
+    text: i === 4 ? longText : `第${i + 1}句字幕`,
+  }));
+  win.kebanLLM.chat = async (system, user) => {
+    if (system.includes("任务：字幕纠错与术语提取")) {
+      return JSON.stringify({ corrections_applied: [], unresolved_items: [], discipline_context: [] });
+    }
+    if (user.includes("遗漏了")) throw new Error("stub: 不应触发补全");
+    const ids = idsFrom(user);
+    return JSON.stringify({
+      paragraphs: [{ title: "正文段", content: "内容。", source_segment_ids: ids.filter((id) => id !== "s0005") }],
+      skipped_segment_ids: ["s0005"],
+    });
+  };
+  try {
+    const doc = await P.generateDocument("测试", src, "测试课程");
+    const fb = doc.segments.find((seg) => seg.fallback);
+    assert.ok(fb, "超限的略过声明不被接受，仍走兜底");
+    assert.deepEqual(fb.source_segment_ids, ["s0005"]);
+    assert.equal(fb.content, longText);
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
+test("生成单元：≤1500 字、长块切在窗口内最大停顿处", () => {
+  const mk = Array.from({ length: 300 }, (_, i) => ({
+    id: "s" + String(i + 1).padStart(4, "0"),
+    t: i * 2,
+    text: "字".repeat(10),
+  }));
+  for (let i = 141; i < 300; i++) mk[i].t += 30;
+  const units = P.planUnits(mk);
+  assert.ok(
+    units.every((u) => u.reduce((sum, x) => sum + x.text.length, 0) <= 1500),
+    "每单元 ≤1500 字",
+  );
+  assert.equal(units[0].length, 141, "超限长块切在最大停顿处");
+  assert.equal(units.flat().length, 300, "不丢字幕");
+});
+
+test("跨单元续写的段落合并回一段（不切断段落）", async () => {
+  const orig = win.kebanLLM.chat;
+  const longItems = Array.from({ length: 200 }, (_, i) => ({ t: i * 2, text: `第${i + 1}句测试字幕` }));
+  let ctxBlock = "";
+  win.kebanLLM.chat = async (system, user) => {
+    if (system.includes("任务：字幕纠错与术语提取")) {
+      return JSON.stringify({ corrections_applied: [], unresolved_items: [], discipline_context: [] });
+    }
+    const ids = idsFrom(user);
+    const at = user.indexOf("前文（上一单元末尾字幕");
+    if (at >= 0) {
+      ctxBlock = user.slice(at, user.indexOf("\n\n字幕内容：", at));
+      return JSON.stringify({
+        paragraphs: [
+          { title: "续段", content: "续写内容。", source_segment_ids: ids.slice(0, 2), continues_previous: true },
+          { title: "后段", content: "后段内容。", source_segment_ids: ids.slice(2) },
+        ],
+      });
+    }
+    return JSON.stringify({
+      paragraphs: [{ title: "前段", content: "前段内容。", source_segment_ids: ids }],
+    });
+  };
+  try {
+    const doc = await P.generateDocument("测试", longItems, "测试课程");
+    assert.ok(ctxBlock.length, "第二单元输入带前文");
+    assert.ok(!ctxBlock.includes("[s"), "前文不带可引用 id");
+    assert.equal(doc.segments.length, 2, "续写段与前段合并为一段");
+    assert.equal(doc.segments[0].title, "前段");
+    assert.equal(doc.segments[0].content, "前段内容。\n\n续写内容。");
+    assert.equal(doc.segments[1].title, "后段");
+    assert.ok(doc.segments[0].end < doc.segments[1].start, "合并后时间范围连续有序");
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
+test("跨单元续写为半句话时直接拼接，不在句中插空行", async () => {
+  const orig = win.kebanLLM.chat;
+  const longItems = Array.from({ length: 200 }, (_, i) => ({ t: i * 2, text: `第${i + 1}句测试字幕` }));
+  win.kebanLLM.chat = async (system, user) => {
+    if (system.includes("任务：字幕纠错与术语提取")) {
+      return JSON.stringify({ corrections_applied: [], unresolved_items: [], discipline_context: [] });
+    }
+    const ids = idsFrom(user);
+    if (user.includes("前文（上一单元末尾字幕")) {
+      return JSON.stringify({
+        paragraphs: [
+          { title: "续段", content: "后半句话。", source_segment_ids: ids.slice(0, 2), continues_previous: true },
+          { title: "后段", content: "后段内容。", source_segment_ids: ids.slice(2) },
+        ],
+      });
+    }
+    return JSON.stringify({
+      paragraphs: [{ title: "前段", content: "前段内容还没有说完，", source_segment_ids: ids }],
+    });
+  };
+  try {
+    const doc = await P.generateDocument("测试", longItems, "测试课程");
+    assert.equal(doc.segments[0].content, "前段内容还没有说完，后半句话。", "半句直接续接");
+    assert.equal(doc.segments.length, 2);
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
+test("模型持续输出失败时程序兜底原始字幕段，不丢内容也不整任务失败", async () => {
+  const orig = win.kebanLLM.chat;
+  win.kebanLLM.chat = async (system) => {
+    if (system.includes("任务：字幕纠错与术语提取")) {
+      return JSON.stringify({ corrections_applied: [], unresolved_items: [], discipline_context: [] });
+    }
+    return "not json";
+  };
+  try {
+    const doc = await P.generateDocument("测试", items, "测试课程");
+    const covered = new Set(doc.segments.flatMap((seg) => seg.source_segment_ids));
+    assert.equal(covered.size, items.length, "全部字幕被兜底段覆盖");
+    assert.ok(
+      doc.segments.every((seg) => seg.fallback === true),
+      "全部走程序兜底段",
+    );
+    assert.ok(
+      doc.segments.every((seg) => seg.title === "原始字幕（未整理）"),
+      "兜底段标题固定",
+    );
+    assert.ok(
+      doc.segments.every((seg) => seg.content.length > 0),
+      "兜底段有原始字幕正文",
+    );
+    assert.deepEqual(doc.meta.corrections_applied, [], "纠错提取失败不影响文稿");
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
+test("单段重新整理：只处理目标字幕区间，不调用纠错/术语提取", async () => {
+  const orig = win.kebanLLM.chat;
+  let extractCalls = 0;
+  let asked = null;
+  win.kebanLLM.chat = async (system, user) => {
+    if (system.includes("任务：字幕纠错与术语提取")) {
+      extractCalls++;
+      return JSON.stringify({ corrections_applied: [], unresolved_items: [], discipline_context: [] });
+    }
+    asked = idsFrom(user);
+    return JSON.stringify({
+      paragraphs: [{ title: "重整理段", content: "重整理内容。", source_segment_ids: asked }],
+    });
+  };
+  try {
+    const src = Array.from({ length: 20 }, (_, i) => ({
+      id: "s" + String(i + 1).padStart(4, "0"),
+      t: i * 2,
+      text: `第${i + 1}句字幕`,
+    }));
+    const res = await P.regenerateSegment("测试", src, "课程", ["s0005", "s0006", "s0007"]);
+    assert.equal(extractCalls, 0, "不调用纠错/术语提取");
+    assert.deepEqual(asked, ["s0005", "s0006", "s0007"], "只输入目标字幕区间");
+    assert.equal(res.segments.length, 1);
+    assert.deepEqual(res.segments[0].source_segment_ids, ["s0005", "s0006", "s0007"]);
+    assert.equal(res.segments[0].fallback, undefined, "整理成功不是兜底段");
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
+test("纠错/术语提取独立调用一次，输出不再混在文稿调用里", async () => {
+  const orig = win.kebanLLM.chat;
+  const seen = [];
+  win.kebanLLM.chat = async (system, user) => {
+    seen.push({ system, user });
+    if (system.includes("任务：字幕纠错与术语提取")) {
+      return JSON.stringify({
+        corrections_applied: [],
+        unresolved_items: [],
+        discipline_context: [{ term: "契丹藏", aliases: [], explanation: "辽代大藏经", evidence: ["s0001"] }],
+      });
+    }
+    const ids = idsFrom(user);
+    assert.ok(!user.includes("corrections_applied"), "文稿输入不带纠错字段");
+    return JSON.stringify({
+      paragraphs: [{ title: "段", content: "内容。", source_segment_ids: ids }],
+    });
+  };
+  try {
+    const doc = await P.generateDocument("测试", items, "测试课程");
+    const docSystems = seen.filter((c) => c.system.includes("任务：生成精读文稿"));
+    const extractCalls = seen.filter((c) => c.system.includes("任务：字幕纠错与术语提取"));
+    assert.equal(docSystems.length, 1, "单单元文稿调用一次");
+    assert.ok(!docSystems[0].system.includes("corrections_applied"), "文稿提示词不再要求纠错字段");
+    assert.equal(extractCalls.length, 1, "纠错/术语提取独立调用一次");
+    assert.equal(idsFrom(extractCalls[0].user).length, items.length, "提取调用输入整篇字幕");
+    assert.equal(doc.meta.discipline_context[0].term, "契丹藏");
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
+test("字幕改字同步文稿：整行替换，局部词仅唯一出现才替换", () => {
+  const segments = [
+    { paragraph_id: "p001", title: "A", content: "寺院说我要一套藏经。", source_segment_ids: ["s0005"] },
+    { paragraph_id: "p002", title: "B", content: "官本藏经和藏经都提到。", source_segment_ids: ["s0006"] },
+    { paragraph_id: "p003", title: "C", content: "别的段。", source_segment_ids: ["s0007"] },
+  ];
+  const out = P.syncDocumentSegments(segments, "s0005", [{ from: "我要一套藏经", to: "我要印套藏经" }]);
+  assert.equal(out[0].content, "寺院说我要印套藏经。", "引用段整行替换");
+  assert.equal(out[1].content, segments[1].content, "不引用该字幕的段不动");
+  assert.equal(out[2].content, segments[2].content, "不引用该字幕的段不动");
+  assert.equal(
+    P.syncDocumentSegments(segments, "s0006", [{ from: "藏经", to: "账金", once: true }]),
+    null,
+    "局部词多次出现不替换",
+  );
+  const one = [{ paragraph_id: "p001", title: "A", content: "只要一部藏经。", source_segment_ids: ["s0006"] }];
+  assert.equal(
+    P.syncDocumentSegments(one, "s0006", [{ from: "藏经", to: "账金", once: true }])[0].content,
+    "只要一部账金。",
+  );
+});
+
+test("存疑条目带 kind：缺省按 asr，glossary 保留 glossary_id，concept 置空", async () => {
+  const orig = win.kebanLLM.chat;
+  win.kebanLLM.chat = async (system, user) => {
+    if (system.includes("任务：字幕纠错与术语提取")) {
+      return JSON.stringify({
+        corrections_applied: [],
+        unresolved_items: [
+          {
+            source_segment_ids: ["s0001"],
+            original_text: "原词甲",
+            possible_interpretations: ["候选甲"],
+            confidence: "low",
+            reason: "听不清",
+          },
+          {
+            source_segment_ids: ["s0002"],
+            original_text: "术语乙",
+            possible_interpretations: [],
+            confidence: "low",
+            reason: "术语表可能有误",
+            kind: "glossary",
+            glossary_id: "g1",
+          },
+          {
+            source_segment_ids: ["s0003"],
+            original_text: "概念丙",
+            possible_interpretations: [],
+            confidence: "low",
+            reason: "表述不确定",
+            kind: "concept",
+            glossary_id: "gx",
+          },
+        ],
+        discipline_context: [],
+      });
+    }
+    const ids = idsFrom(user);
+    return JSON.stringify({ paragraphs: [{ title: "段", content: "内容。", source_segment_ids: ids }] });
+  };
+  try {
+    const doc = await P.generateDocument("测试", items, "测试课程");
+    assert.deepEqual(
+      doc.meta.unresolved_items.map((u) => u.kind),
+      ["asr", "glossary", "concept"],
+    );
+    assert.equal(doc.meta.unresolved_items[0].glossary_id, null);
+    assert.equal(doc.meta.unresolved_items[1].glossary_id, "g1");
+    assert.equal(doc.meta.unresolved_items[2].glossary_id, null);
+    assert.deepEqual(doc.meta.unresolved_items[0].possible_interpretations, ["候选甲"]);
   } finally {
     win.kebanLLM.chat = orig;
   }

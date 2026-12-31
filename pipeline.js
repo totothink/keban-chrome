@@ -3,12 +3,18 @@
 (() => {
   const FILLERS = ["那么", "当然", "就是说", "嗯", "啊", "呃", "对吧", "所以说", "然后"];
   const FILLER_RE = new RegExp("^(?:" + FILLERS.join("|") + ")+");
-  const MAX_CALL_CHARS = 3000; // 阶段1（精读文稿）单次 LLM 调用输入上限（字符）；过大易截断/漏段
+  const UNIT_MAX_CHARS = 1500; // 阶段1（精读文稿）单单元输入上限（字符），分单元生成；过大易截断/漏段
+  const UNIT_MIN_FILL_RATIO = 0.6; // 长块内选切点时只在窗口后半段找最大停顿
+  const CONTEXT_ITEMS = 10; // 传给下一单元的前文字幕条数上限（仅供衔接，不可引用）
+  const CONTEXT_CHARS = 150; // 前文字符上限
+  const MAX_SPLIT_DEPTH = 4; // 单元仍有遗漏时对半拆分的最大深度，超过则程序兜底
+  const TAIL_COVER_THRESHOLD = 30; // 片尾连续未覆盖 <30 条放过（闲谈/片尾小尾巴）；其它任何遗漏都必须补齐
+  const SKIP_MAX_ITEMS = 5; // 模型可声明略过的非讲授连续字幕条数上限
+  const SKIP_MAX_CHARS = 60; // 单段可略过的非讲授字幕字数上限
+  const SKIP_MAX_RATIO = 0.1; // 单次输入中可略过字幕的总字数占比上限
+  const FALLBACK_TITLE = "原始字幕（未整理）";
   const OUTLINE_MAX_CHARS = 60000; // 阶段2（分集纲要）整篇一次生成的输入上限（ADR 0013 §3.4），超过才分块
   const OVERLAP_PARAGRAPHS = 2; // 阶段2分块重叠段落数
-  const FILL_CHUNK_CHARS = 1500; // 遗漏区间补全时单次补调用的输入上限
-  const MAX_FILL_DEPTH = 4; // 补全仍不完整时对半拆分的最大递归深度
-  const TAIL_COVER_THRESHOLD = 30; // 片尾连续未覆盖 <30 条放过（闲谈/片尾小尾巴）；其它任何遗漏都必须补齐
   const G = typeof window !== "undefined" ? window : globalThis;
   const P = G.kebanPrompts; // 提示词模板（prompts.js）
 
@@ -85,27 +91,42 @@
     return items.map((x) => `[${x.id}] ${x.text}`).join("\n");
   }
 
-  // 按字符上限顺序切分，保持字幕顺序
-  function splitItemsByChars(items, limit) {
+  // ---------- 生成单元：停顿 4s 切块，超限的长块在窗口后半段的最大停顿处切开，再按字数合并 ----------
+  function splitAtLongestPause(block, limit) {
     const out = [];
-    let cur = [],
-      chars = 0;
-    for (const x of items) {
-      const len = x.text.length;
-      if (cur.length && chars + len > limit) {
-        out.push(cur);
-        cur = [];
-        chars = 0;
+    let rest = block;
+    while (rest.length) {
+      let total = 0;
+      for (const x of rest) total += x.text.length;
+      if (total <= limit) {
+        out.push(rest);
+        break;
       }
-      cur.push(x);
-      chars += len;
+      let acc = 0;
+      let cut = 0;
+      let bestAt = 0;
+      let bestGap = -1;
+      for (let i = 0; i < rest.length; i++) {
+        acc += rest[i].text.length;
+        if (acc > limit) break;
+        cut = i + 1;
+        if (acc >= limit * UNIT_MIN_FILL_RATIO) {
+          const gap = i + 1 < rest.length ? rest[i + 1].t - rest[i].t : 0;
+          if (gap > bestGap) {
+            bestGap = gap;
+            bestAt = i + 1;
+          }
+        }
+      }
+      const at = bestAt || cut || 1;
+      out.push(rest.slice(0, at));
+      rest = rest.slice(at);
     }
-    if (cur.length) out.push(cur);
     return out;
   }
 
-  // ---------- 语义分块（停顿 4s 切分 + 3000 字上限；分块调用由 groupBatches 处理） ----------
-  function chunk(items) {
+  function planUnits(items) {
+    if (!items.length) return [];
     const blocks = [];
     let cur = [items[0]];
     for (const r of items.slice(1)) {
@@ -117,32 +138,32 @@
       }
     }
     blocks.push(cur);
-    const out = [];
-    for (const b of blocks) {
-      const chars = b.reduce((s, x) => s + x.text.length, 0);
-      if (chars <= 3000 || b.length <= 1) out.push(b);
-      else out.push(...splitItemsByChars(b, 3000));
+    const units = [];
+    let unit = [];
+    let chars = 0;
+    for (const piece of blocks.flatMap((b) => splitAtLongestPause(b, UNIT_MAX_CHARS))) {
+      const c = piece.reduce((s, x) => s + x.text.length, 0);
+      if (unit.length && chars + c > UNIT_MAX_CHARS) {
+        units.push(unit);
+        unit = [];
+        chars = 0;
+      }
+      unit.push(...piece);
+      chars += c;
     }
-    return out;
+    if (unit.length) units.push(unit);
+    return units;
   }
 
-  // 分块批次：按字符上限合并；批次之间不重叠，避免同一条字幕在两个批次里重复成段
-  function groupBatches(blocks, limit) {
-    const batches = [];
-    let cur = [],
-      curChars = 0;
-    for (const b of blocks) {
-      const chars = b.reduce((s, x) => s + x.text.length, 0);
-      if (cur.length && curChars + chars > limit) {
-        batches.push(cur);
-        cur = [];
-        curChars = 0;
-      }
-      cur.push(...b);
-      curChars += chars;
+  // 上一单元末尾字幕，只作下一单元的衔接参考，不携带 id、不可引用
+  function tailContext(unit) {
+    const lines = [];
+    let chars = 0;
+    for (let i = unit.length - 1; i >= 0 && lines.length < CONTEXT_ITEMS && chars < CONTEXT_CHARS; i--) {
+      lines.unshift(unit[i].text);
+      chars += unit[i].text.length;
     }
-    if (cur.length) batches.push(cur);
-    return batches;
+    return lines.join("\n");
   }
 
   // ---------- 提示词模板（prompts.js：CORE / DOC_SYSTEM / OUTLINE_SYSTEM） ----------
@@ -180,31 +201,64 @@
     return `\n\n本课程已确认术语（以其为准；若发现术语表有误，记入 unresolved_items，不得自行改写）：\n${lines}`;
   }
 
-  async function callDocLLM(videoTitle, courseTitle, items, hint, rejected = [], glossary = []) {
+  async function callDocLLM(videoTitle, courseTitle, items, hint, rejected = [], glossary = [], context = "") {
+    const ctxBlock = context
+      ? `\n\n前文（上一单元末尾字幕，仅供衔接参考，不得引用、不要重复整理；若本单元开头是它的直接续写，第一段加 "continues_previous": true，且只写续写部分）：\n${context}`
+      : "";
     const json = await chatJson(
       P.DOC_SYSTEM,
-      `视频标题：${videoTitle}\n\n课程名称：${courseTitle || "（未知）"}\n\n字幕内容：\n${formatItems(items)}${glossaryHint(glossary)}${rejectedHint(rejected)}${hint ? "\n\n" + hint : ""}`,
+      `视频标题：${videoTitle}\n\n课程名称：${courseTitle || "（未知）"}${ctxBlock}\n\n字幕内容：\n${formatItems(items)}${glossaryHint(glossary)}${rejectedHint(rejected)}${hint ? "\n\n" + hint : ""}`,
     );
-    if (!Array.isArray(json.paragraphs) || !json.paragraphs.length) throw new Error("LLM 输出格式异常");
+    if (!json || (!Array.isArray(json.paragraphs) && !Array.isArray(json.skipped_segment_ids))) {
+      throw new Error("LLM 输出格式异常");
+    }
     return json;
   }
 
-  // 段落引用校验：source_segment_ids 必须真实存在；非法/缺失字段的段落丢弃，空引用段落触发重试
-  function validateParagraphs(json, index, strict) {
-    const valid = new Set(index.map((x) => x.id));
-    const mapped = (json.paragraphs || [])
-      .map((p) => ({ ...p, source_segment_ids: (p.source_segment_ids || []).filter((id) => valid.has(id)) }))
-      .filter((p) => p.title && p.content);
-    const bad = mapped.filter((p) => !p.source_segment_ids.length);
-    if (!strict && bad.length) return { ok: false, badCount: bad.length };
-    const good = mapped.filter((p) => p.source_segment_ids.length);
-    if (!good.length) throw new Error("段落引用校验失败");
-    return { ok: true, paragraphs: good };
+  async function extractAnnotations(videoTitle, index, courseTitle, rejected = [], glossary = []) {
+    try {
+      const json = await chatJson(
+        P.EXTRACT_SYSTEM,
+        `视频标题：${videoTitle}\n\n课程名称：${courseTitle || "（未知）"}\n\n字幕内容：\n${formatItems(index)}${glossaryHint(glossary)}${rejectedHint(rejected)}`,
+      );
+      return json || {};
+    } catch {
+      return {};
+    }
   }
 
-  // 批次内未被任何段落引用的字幕，按连续区间返回（中段漏段、尾部缺失都能发现）
-  function uncoveredRuns(batch, paragraphs) {
-    const covered = new Set();
+  // 模型声明的「非讲授、可略过」字幕：只接受本次输入内的短小连续段（≤5 条且 ≤60 字），总字数占比 ≤10%
+  function acceptedSkipped(span, rawIds) {
+    if (!Array.isArray(rawIds) || !rawIds.length) return new Set();
+    const valid = new Set(span.map((x) => x.id));
+    const picked = new Set(rawIds.filter((id) => valid.has(id)));
+    if (!picked.size) return new Set();
+    const runs = [];
+    let cur = [];
+    for (const it of span) {
+      if (picked.has(it.id)) cur.push(it);
+      else if (cur.length) {
+        runs.push(cur);
+        cur = [];
+      }
+    }
+    if (cur.length) runs.push(cur);
+    const budget = Math.floor(span.reduce((sum, x) => sum + x.text.length, 0) * SKIP_MAX_RATIO);
+    const accepted = new Set();
+    let used = 0;
+    for (const run of runs) {
+      const chars = run.reduce((sum, x) => sum + x.text.length, 0);
+      if (run.length > SKIP_MAX_ITEMS || chars > SKIP_MAX_CHARS) continue;
+      if (used + chars > budget) continue;
+      used += chars;
+      for (const it of run) accepted.add(it.id);
+    }
+    return accepted;
+  }
+
+  // 批次内未被任何段落引用的字幕（已声明略过的非讲授字幕不算遗漏），按连续区间返回
+  function uncoveredRuns(batch, paragraphs, skipped = null) {
+    const covered = new Set(skipped || []);
     for (const p of paragraphs) for (const id of p.source_segment_ids || []) covered.add(id);
     const runs = [];
     let cur = [];
@@ -226,91 +280,107 @@
     const index = buildSegmentIndex(cleaned);
     const rejected = options.rejectedCorrections || [];
     const glossary = options.glossary || [];
-    const totalChars = index.reduce((s, x) => s + x.text.length, 0);
-    const batches = totalChars <= MAX_CALL_CHARS ? [index] : groupBatches(chunk(index), MAX_CALL_CHARS);
+    const units = planUnits(index);
     const onProgress = typeof options.onProgress === "function" ? options.onProgress : null;
-    if (onProgress) onProgress({ done: 0, total: batches.length });
+    const totalSteps = units.length + (options.skipExtraction ? 0 : 1); // 各单元 + 1 次全片纠错/术语提取
+    if (onProgress) onProgress({ done: 0, total: totalSteps });
     const results = [];
-
-    const callValidated = async (batch, hint) => {
-      let json = await callDocLLM(videoTitle, courseTitle, batch, hint, rejected, glossary);
-      let v = validateParagraphs(json, index, false);
-      if (!v.ok) {
-        const retryHint = `${hint ? hint + "；" : ""}上一轮有 ${v.badCount} 个段落的 source_segment_ids 为空，请为每段关联真实存在的 segment_id 后重新输出完整 JSON`;
-        json = await callDocLLM(videoTitle, courseTitle, batch, retryHint, rejected, glossary);
-        v = validateParagraphs(json, index, true);
-      }
-      return { paragraphs: v.paragraphs, json };
-    };
 
     const isOutputFailure = (e) =>
       /JSON 解析失败|LLM 输出未包含 JSON|LLM 输出格式异常|段落引用校验失败/.test(String(e?.message || e));
 
-    const gapHint = (run, kind) => {
-      const range = run.length > 1 ? `${run[0].id}–${run[run.length - 1].id}` : run[0].id;
-      const where = kind === "tail" ? "该批末尾" : "以下";
-      return `上一轮文稿遗漏了${where} ${run.length} 条字幕（${range}），请只根据这些字幕生成对应的精读文稿段落，并输出完整 JSON`;
-    };
-
-    // 模型输出截断/只写了一部分时：对遗漏字幕单独补生成；仍不完整就对半拆分递归
-    const fill = async (run, kind, depth) => {
-      if (!run.length) return;
-      let pending = run;
-      let tries = run.length <= 2 ? 2 : 1;
-      while (pending.length && tries > 0) {
-        tries--;
-        let res = null;
-        try {
-          res = await callValidated(pending, gapHint(pending, kind));
-        } catch (e) {
-          if (!isOutputFailure(e)) throw e;
-        }
-        if (res) {
-          results.push(res);
-          const left = uncoveredRuns(pending, res.paragraphs);
-          if (!left.length) return;
-          pending = left.flat();
-        }
-        if (!pending.length) return;
-        if (tries > 0) continue;
-        if (depth >= MAX_FILL_DEPTH || pending.length <= 1) return;
-        const half = Math.ceil(pending.length / 2);
-        await fill(pending.slice(0, half), kind, depth + 1);
-        await fill(pending.slice(half), kind, depth + 1);
-        return;
+    const callValidated = async (subset, hint, context = "") => {
+      const attempt = async (promptHint) => {
+        const json = await callDocLLM(videoTitle, courseTitle, subset, promptHint, rejected, glossary, context);
+        const valid = new Set(subset.map((x) => x.id));
+        const mapped = (Array.isArray(json.paragraphs) ? json.paragraphs : [])
+          .map((p) => ({ ...p, source_segment_ids: (p.source_segment_ids || []).filter((id) => valid.has(id)) }))
+          .filter((p) => p.title && p.content);
+        const bad = mapped.filter((p) => !p.source_segment_ids.length);
+        const good = mapped.filter((p) => p.source_segment_ids.length);
+        const skipped = acceptedSkipped(subset, json.skipped_segment_ids);
+        const covered = new Set([...skipped, ...good.flatMap((p) => p.source_segment_ids)]);
+        return {
+          json,
+          paragraphs: good,
+          badCount: bad.length,
+          skipped,
+          complete: subset.every((x) => covered.has(x.id)),
+        };
+      };
+      let res = await attempt(hint);
+      if (res.badCount) {
+        const retryHint = `${hint ? hint + "；" : ""}上一轮有 ${res.badCount} 个段落的 source_segment_ids 为空，请为每段关联本单元真实存在的 segment_id 后重新输出完整 JSON`;
+        res = await attempt(retryHint);
       }
+      if (!res.paragraphs.length && !res.complete) throw new Error("段落引用校验失败");
+      return { paragraphs: res.paragraphs, json: res.json, skipped: res.skipped };
     };
 
-    const fillRun = async (run, kind) => {
-      for (const piece of splitItemsByChars(run, FILL_CHUNK_CHARS)) await fill(piece, kind, 0);
+    const gapHint = (run) => {
+      const range = run.length > 1 ? `${run[0].id}–${run[run.length - 1].id}` : run[0].id;
+      return `上一轮文稿遗漏了以下 ${run.length} 条字幕（${range}），请只根据这些字幕生成对应的精读文稿段落，并输出完整 JSON`;
     };
 
-    for (let bi = 0; bi < batches.length; bi++) {
-      const batch = batches[bi];
-      const isLastBatch = bi === batches.length - 1;
+    const fallbackResult = (run) => ({
+      paragraphs: [
+        {
+          title: FALLBACK_TITLE,
+          content: run.map((x) => x.text).join(""),
+          source_segment_ids: run.map((x) => x.id),
+          fallback: true,
+        },
+      ],
+      json: {},
+    });
+
+    // 对区间做一次生成；仍有遗漏就对遗漏区间对半拆小重试，拆到最小/超深度仍失败则程序兜底，保证全覆盖
+    const processSpan = async (span, hint, depth, opts = {}) => {
+      if (!span.length) return;
       let res = null;
       try {
-        res = await callValidated(batch, "");
+        res = await callValidated(span, hint, opts.context || "");
       } catch (e) {
         if (!isOutputFailure(e)) throw e;
       }
-      if (!res) {
-        await fillRun(batch, "mid");
-      } else {
-        results.push(res);
-        const runs = uncoveredRuns(batch, res.paragraphs);
-        for (const run of runs) {
-          const isSuffix = run[run.length - 1].id === batch[batch.length - 1].id;
-          if (isLastBatch && isSuffix && run.length < TAIL_COVER_THRESHOLD) continue;
-          await fillRun(run, isSuffix ? "tail" : "mid");
+      if (res) results.push(res);
+      const left = res ? uncoveredRuns(span, res.paragraphs, res.skipped) : [span];
+      for (const run of left) {
+        const isDocTail =
+          depth === 0 &&
+          opts.allowTailSkip &&
+          run[run.length - 1].id === span[span.length - 1].id &&
+          run.length < TAIL_COVER_THRESHOLD;
+        if (isDocTail) continue;
+        if (run.length <= 1 || depth >= MAX_SPLIT_DEPTH) {
+          results.push(fallbackResult(run));
+          continue;
         }
+        const half = Math.ceil(run.length / 2);
+        await processSpan(run.slice(0, half), gapHint(run.slice(0, half)), depth + 1);
+        await processSpan(run.slice(half), gapHint(run.slice(half)), depth + 1);
       }
-      if (onProgress) onProgress({ done: bi + 1, total: batches.length });
+    };
+
+    for (let ui = 0; ui < units.length; ui++) {
+      await processSpan(units[ui], "", 0, {
+        context: ui > 0 ? tailContext(units[ui - 1]) : "",
+        allowTailSkip: ui === units.length - 1,
+      });
+      if (onProgress) onProgress({ done: ui + 1, total: totalSteps });
     }
 
-    // 完整性校验：除片尾小尾巴外不允许有字幕未被任何段落引用，避免静默保存残缺文稿
+    const annotations = options.skipExtraction
+      ? {}
+      : await extractAnnotations(videoTitle, index, courseTitle, rejected, glossary);
+    if (!options.skipExtraction && onProgress) onProgress({ done: totalSteps, total: totalSteps });
+
+    // 完整性校验：除片尾小尾巴与模型声明的非讲授短句外不允许有字幕未被任何段落引用（兜底段应保证恒成立）
     const covered = new Set();
-    for (const r of results) for (const p of r.paragraphs) for (const id of p.source_segment_ids) covered.add(id);
+    for (const r of results) {
+      for (const p of r.paragraphs) for (const id of p.source_segment_ids) covered.add(id);
+      for (const id of r.skipped || []) covered.add(id);
+    }
     const missing = index.filter((x) => !covered.has(x.id));
     if (missing.length) {
       let tailLen = 0;
@@ -321,70 +391,98 @@
         );
       }
     }
-    // 合并：段落重编号、纠错只收 high、medium/low 转 unresolved、quality_report 逐项合并
+
+    // 段落按字幕顺序排列：补全/兜底段落晚于同单元后段产出，不能按 results 顺序拼
+    const pos = new Map(index.map((x, i) => [x.id, i]));
+    const ordered = results
+      .flatMap((r) => r.paragraphs)
+      .map((p, i) => ({ p, i, at: Math.min(Infinity, ...p.source_segment_ids.map((id) => pos.get(id))) }))
+      .sort((a, b) => a.at - b.at || a.i - b.i)
+      .map((x) => x.p);
+
+    // 边界衔接：单元首段声明续写前文时与上一段合并（标题沿用前段、引用与时间取并集）
+    const unitStarts = new Set(units.map((u) => u[0].id));
+    const merged = [];
+    for (const p of ordered) {
+      const firstId = p.source_segment_ids.reduce(
+        (best, id) => (pos.get(id) < pos.get(best) ? id : best),
+        p.source_segment_ids[0],
+      );
+      const prev = merged[merged.length - 1];
+      if (p.continues_previous === true && prev && !prev.fallback && unitStarts.has(firstId)) {
+        // 前段以完整句收尾才分段，半句话直接续接，避免合并后句子被空行断开
+        const glue = /[。！？!?…][”’」』）)\]】]*$/.test(prev.content.trimEnd()) ? "\n\n" : "";
+        prev.content = `${prev.content}${glue}${p.content}`;
+        prev.source_segment_ids = [...prev.source_segment_ids, ...p.source_segment_ids];
+        continue;
+      }
+      merged.push({ ...p });
+    }
+
+    // 合并：段落重编号；纠错只收 high、medium/low 转 unresolved
     const validSet = new Set(index.map((x) => x.id));
     let n = 0;
     const segments = [];
+    for (const p of merged) {
+      const t = resolveTimeRange(p.source_segment_ids, index);
+      const seg = {
+        paragraph_id: "p" + String(++n).padStart(3, "0"),
+        title: p.title,
+        content: p.fallback ? p.content : reflowParagraphs(p.content),
+        source_segment_ids: p.source_segment_ids,
+        start: t ? t.start : 0,
+        end: t ? t.end : 0,
+      };
+      if (p.fallback) seg.fallback = true;
+      segments.push(seg);
+    }
     const correctionsApplied = [];
     const unresolved = [];
+    for (const c of annotations.corrections_applied || []) {
+      if (c.confidence === "high" && c.source_segment_id && validSet.has(c.source_segment_id)) {
+        correctionsApplied.push({ ...c, source: c.source === "glossary" ? "glossary" : "model" });
+      } else if (c.original_text) {
+        unresolved.push({
+          source_segment_ids: c.source_segment_id && validSet.has(c.source_segment_id) ? [c.source_segment_id] : [],
+          original_text: c.original_text,
+          possible_interpretations: [],
+          confidence: c.confidence === "high" ? "medium" : c.confidence || "low",
+          reason: "LLM 纠错置信度不足，保留原表达待核实",
+          kind: "asr",
+        });
+      }
+    }
+    for (const u of annotations.unresolved_items || []) {
+      if (!u.original_text) continue;
+      const kind = ["asr", "glossary", "concept"].includes(u.kind) ? u.kind : "asr";
+      unresolved.push({
+        ...u,
+        kind,
+        glossary_id: kind === "glossary" ? u.glossary_id || null : null,
+        source_segment_ids: (u.source_segment_ids || []).filter((id) => validSet.has(id)),
+      });
+    }
     const q = {
       preserves_original_order: true,
       preserves_arguments: true,
       preserves_examples: true,
       contains_external_content: false,
     };
-    for (const r of results) {
-      for (const p of r.paragraphs) {
-        const t = resolveTimeRange(p.source_segment_ids, index);
-        segments.push({
-          paragraph_id: "p" + String(++n).padStart(3, "0"),
-          title: p.title,
-          content: reflowParagraphs(p.content),
-          source_segment_ids: p.source_segment_ids,
-          start: t ? t.start : 0,
-          end: t ? t.end : 0,
-        });
-      }
-      for (const c of r.json.corrections_applied || []) {
-        if (c.confidence === "high" && c.source_segment_id && validSet.has(c.source_segment_id)) {
-          correctionsApplied.push({ ...c, source: c.source === "glossary" ? "glossary" : "model" });
-        } else if (c.original_text) {
-          unresolved.push({
-            source_segment_ids: c.source_segment_id && validSet.has(c.source_segment_id) ? [c.source_segment_id] : [],
-            original_text: c.original_text,
-            possible_interpretations: [],
-            confidence: c.confidence === "high" ? "medium" : c.confidence || "low",
-            reason: "LLM 纠错置信度不足，保留原表达待核实",
-          });
-        }
-      }
-      for (const u of r.json.unresolved_items || []) {
-        if (!u.original_text) continue;
-        unresolved.push({ ...u, source_segment_ids: (u.source_segment_ids || []).filter((id) => validSet.has(id)) });
-      }
-      const qr = r.json.quality_report || {};
-      q.preserves_original_order = q.preserves_original_order && qr.preserves_original_order !== false;
-      q.preserves_arguments = q.preserves_arguments && qr.preserves_arguments !== false;
-      q.preserves_examples = q.preserves_examples && qr.preserves_examples !== false;
-      q.contains_external_content = q.contains_external_content || !!qr.contains_external_content;
-    }
     q.all_paragraphs_have_source_ids = segments.every((s) => s.source_segment_ids.length);
     const disciplineContext = [];
     const seenTerms = new Set();
-    for (const r of results) {
-      for (const t of r.json.discipline_context || []) {
-        const term = String((t && t.term) || "").trim();
-        if (!term) continue;
-        const key = term.toLowerCase();
-        if (seenTerms.has(key)) continue;
-        seenTerms.add(key);
-        disciplineContext.push({
-          term,
-          aliases: Array.isArray(t.aliases) ? t.aliases.map(String).filter(Boolean) : [],
-          explanation: String(t.explanation || "").trim(),
-          evidence: Array.isArray(t.evidence) ? t.evidence.map(String) : t.evidence ? [String(t.evidence)] : [],
-        });
-      }
+    for (const t of annotations.discipline_context || []) {
+      const term = String((t && t.term) || "").trim();
+      if (!term) continue;
+      const key = term.toLowerCase();
+      if (seenTerms.has(key)) continue;
+      seenTerms.add(key);
+      disciplineContext.push({
+        term,
+        aliases: Array.isArray(t.aliases) ? t.aliases.map(String).filter(Boolean) : [],
+        explanation: String(t.explanation || "").trim(),
+        evidence: Array.isArray(t.evidence) ? t.evidence.map(String) : t.evidence ? [String(t.evidence)] : [],
+      });
     }
     return {
       segments,
@@ -396,6 +494,18 @@
         prompt_version: P.PROMPT_VERSION,
       },
     };
+  }
+
+  // 只重新整理指定字幕区间（「未整理」兜底段的单段重试）；不触发纠错/术语提取
+  async function regenerateSegment(videoTitle, items, courseTitle, targetIds, options = {}) {
+    const wanted = new Set(targetIds || []);
+    const subset = (items || []).filter((x) => x && wanted.has(x.id));
+    if (!subset.length) throw new Error("未找到对应字幕");
+    const { segments, meta } = await generateDocument(videoTitle, subset, courseTitle, {
+      ...options,
+      skipExtraction: true,
+    });
+    return { segments, meta };
   }
 
   // ---------- 阶段 2：分集纲要生成（基于精读文稿 + 课程目录，输出可走通的授课思路路线） ----------
@@ -789,6 +899,7 @@
             possible_interpretations: [],
             confidence: "medium",
             reason: "纠错原文未在字幕行中找到，保留原样待核实",
+            kind: "asr",
           });
         }
         continue;
@@ -840,6 +951,31 @@
     return text;
   }
 
+  // 把字幕行文本变更同步到引用它的文稿段落：整行替换；once 的局部替换仅在段落中唯一出现时才做（避免误伤同词）
+  function syncDocumentSegments(segments, segmentId, replacements) {
+    const list = (replacements || []).filter((r) => r && r.from && r.to && r.from !== r.to);
+    if (!Array.isArray(segments) || !segmentId || !list.length) return null;
+    let changed = false;
+    const out = segments.map((s) => {
+      if (!Array.isArray(s.source_segment_ids) || !s.source_segment_ids.includes(segmentId)) return s;
+      let content = String(s.content ?? s.body ?? "");
+      let hit = false;
+      for (const r of list) {
+        if (!content.includes(r.from)) continue;
+        if (r.once && content.split(r.from).length !== 2) continue;
+        content = content.split(r.from).join(r.to);
+        hit = true;
+        if (!r.once) break;
+      }
+      if (!hit) return s;
+      changed = true;
+      const next = { ...s, content };
+      delete next.body;
+      return next;
+    });
+    return changed ? out : null;
+  }
+
   // ---------- SRT/VTT 字幕解析（无平台字幕时上传兜底） ----------
   function parseSubtitleText(text) {
     const lines = text.replace(/\r/g, "").split("\n");
@@ -875,11 +1011,12 @@
   G.kebanPipeline = {
     cleanText,
     reflowParagraphs,
-    chunk,
+    planUnits,
     parseSubtitleText,
     buildSegmentIndex,
     resolveTimeRange,
     generateDocument,
+    regenerateSegment,
     generateOutline,
     segmentRawIndex,
     segmentIdForRawIndex,
@@ -888,5 +1025,6 @@
     normalizeGlossaryEvidence,
     applyModelCorrections,
     rebuildSegmentText,
+    syncDocumentSegments,
   };
 })();

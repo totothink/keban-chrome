@@ -795,14 +795,37 @@
     const key = c.videoKey;
     const sub = await window.kebanDB.getSubtitle(key);
     if (!sub?.items?.length) throw new Error("当前字幕不存在");
+    const doc = await window.kebanDB.getDocument(key);
+    let idx = window.kebanPipeline.segmentRawIndex(sub.items, c.segmentId);
+    if (idx < 0 && Number.isInteger(c.rawIndex)) idx = c.rawIndex;
+    if (idx < 0 || !sub.items[idx]) throw new Error("字幕行不存在");
+    const oldLine = sub.items[idx].text;
+    // 撤销手动改字：只恢复到这次改字前的文本，不按账本重放（避免连带回滚已作废的模型纠错）
+    if (c.origin === "user") {
+      const restored = c.before || oldLine;
+      const items = sub.items.map((x, i) => (i === idx ? { ...x, text: restored } : x));
+      const updated = await window.kebanDB.rejectCorrection(key, c.id, {
+        source: sub.source,
+        items,
+        fromPublic: sub.fromPublic,
+        title: sub.title,
+      });
+      subsCache = items;
+      const sync = await syncDocumentAfterSubtitleChange(key, doc, c.segmentId, [{ from: oldLine, to: restored }]);
+      return {
+        ok: true,
+        correction: updated,
+        subtitles: items,
+        corrections: await window.kebanDB.listCorrections(key),
+        glossary: null,
+        ...sync,
+      };
+    }
     const all = await window.kebanDB.listCorrections(key);
     const segRecords = all
       .filter((r) => r.segmentId === c.segmentId)
       .map((r) => (r.id === c.id ? { ...r, status: "rejected" } : r));
-    let idx = window.kebanPipeline.segmentRawIndex(sub.items, c.segmentId);
-    if (idx < 0 && Number.isInteger(c.rawIndex)) idx = c.rawIndex;
-    if (idx < 0 || !sub.items[idx]) throw new Error("字幕行不存在");
-    const baseText = segRecords[0]?.before ?? sub.items[idx].text;
+    const baseText = segRecords[0]?.before ?? oldLine;
     const text = window.kebanPipeline.rebuildSegmentText(baseText, segRecords);
     const items = sub.items.map((x, i) => (i === idx ? { ...x, text } : x));
     const updated = await window.kebanDB.rejectCorrection(key, c.id, {
@@ -825,12 +848,17 @@
         }
       }
     }
+    const sync = await syncDocumentAfterSubtitleChange(key, doc, c.segmentId, [
+      { from: oldLine, to: text },
+      { from: c.correctedText, to: c.originalText, once: true },
+    ]);
     return {
       ok: true,
       correction: updated,
       subtitles: items,
       corrections: await window.kebanDB.listCorrections(key),
       glossary,
+      ...sync,
     };
   }
 
@@ -864,6 +892,19 @@
     };
   }
 
+  async function syncDocumentAfterSubtitleChange(key, doc, segmentId, replacements) {
+    if (!doc?.segments?.length) return { docSynced: false };
+    const synced = window.kebanPipeline.syncDocumentSegments(doc.segments, segmentId, replacements);
+    if (synced) {
+      await window.kebanDB.updateDocument(key, { segments: synced, status: "ready", staleIgnoredVersion: null });
+      return { docSynced: true, segments: synced };
+    }
+    const unsyncedTitles = doc.segments
+      .filter((s) => Array.isArray(s.source_segment_ids) && s.source_segment_ids.includes(segmentId))
+      .map((s) => s.title || "");
+    return { docSynced: false, unsyncedTitles };
+  }
+
   async function editSubtitleLine(index, text) {
     const info = await getPageInfo();
     if (!info.ok) throw new Error(info.error || "未识别视频");
@@ -877,6 +918,7 @@
       return { ok: true, subtitles: sub.items, corrections: await window.kebanDB.listCorrections(key) };
     }
     const segId = window.kebanPipeline.segmentIdForRawIndex(sub.items, index) || "raw:" + index;
+    const doc = await window.kebanDB.getDocument(key);
     const all = await window.kebanDB.listCorrections(key);
     const superseded = all
       .filter((r) => r.segmentId === segId && r.origin !== "user" && (r.status === "applied" || r.status === "confirmed"))
@@ -917,11 +959,13 @@
         glossary = nextEntries;
       }
     }
+    const sync = await syncDocumentAfterSubtitleChange(key, doc, segId, [{ from: before, to: nextText }]);
     return {
       ok: true,
       subtitles: items,
       corrections: await window.kebanDB.listCorrections(key),
       glossary,
+      ...sync,
     };
   }
 
@@ -1006,6 +1050,21 @@
     return { ok: true, segments, manuallyEdited: true };
   }
 
+  async function deleteDocSegment(paragraphId) {
+    const info = await getPageInfo();
+    if (!info.ok) throw new Error(info.error || "未识别视频");
+    const key = videoKey(info);
+    const doc = await window.kebanDB.getDocument(key);
+    const idx = (doc?.segments || []).findIndex((s) => s.paragraph_id === paragraphId);
+    if (idx < 0) throw new Error("文稿段落不存在");
+    if (!doc.segments[idx].fallback) throw new Error("只能删除未整理段落");
+    if (doc.segments.length <= 1) throw new Error("文稿至少保留一段");
+    const segments = doc.segments.filter((_, i) => i !== idx);
+    await window.kebanDB.updateDocument(key, { segments, meta: { ...(doc.meta || {}) }, locallyEdited: true });
+    await window.kebanDB.markOutlineStale(key);
+    return { ok: true, segments };
+  }
+
   async function saveOutlineEdit(nodes) {
     if (!nodes || typeof nodes !== "object" || Array.isArray(nodes)) throw new Error("纲要格式无效");
     const info = await getPageInfo();
@@ -1046,7 +1105,7 @@
   }
 
   async function resolveUnresolved(uid, status = "dismissed") {
-    const nextStatus = status === "resolved" ? "resolved" : "dismissed";
+    const nextStatus = ["resolved", "dismissed", "pending"].includes(status) ? status : "dismissed";
     const info = await getPageInfo();
     if (!info.ok) throw new Error(info.error || "未识别视频");
     const key = videoKey(info);
@@ -1583,8 +1642,8 @@
           if (!info.ok) return sendResponse(info);
           const key = videoKey(info);
           try {
-            const mode = ["all", "document", "outline"].includes(msg.mode) ? msg.mode : "document";
-            if (mode !== "outline") {
+            const mode = ["document", "outline", "repair"].includes(msg.mode) ? msg.mode : "document";
+            if (mode !== "outline" && mode !== "repair") {
               const sub = await loadSubtitleForGeneration(info);
               if (!sub?.items?.length) return sendResponse({ ok: false, error: "无字幕，无法生成" });
               if (!sub.record) {
@@ -1598,6 +1657,7 @@
             const payload = {
               videoKey: key,
               mode,
+              paragraphId: msg.paragraphId || null,
               snapshot: msg.snapshot !== false,
               info: {
                 bvid: info.bvid,
@@ -1746,6 +1806,13 @@
         case "FIND_SUBTITLE_LINES": {
           try {
             return sendResponse(await findSubtitleLines(msg.segmentIds, msg.query));
+          } catch (e) {
+            return sendResponse({ ok: false, error: e.message });
+          }
+        }
+        case "DELETE_DOC_SEGMENT": {
+          try {
+            return sendResponse(await deleteDocSegment(msg.paragraphId));
           } catch (e) {
             return sendResponse({ ok: false, error: e.message });
           }

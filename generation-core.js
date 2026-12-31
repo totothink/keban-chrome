@@ -11,6 +11,12 @@
     return items.map((u, i) => ({ ...u, uid: u.uid || "u" + String(i + 1).padStart(3, "0") }));
   }
 
+  // 跨重新生成识别同一存疑：kind + 字幕 id 集合 + 原文（不依赖 reason 措辞与 uid）
+  function unresolvedKey(u) {
+    const ids = (Array.isArray(u.source_segment_ids) ? u.source_segment_ids : []).slice().sort().join(",");
+    return [u.kind || "asr", ids, String(u.original_text || "").trim()].join("|");
+  }
+
   async function autoSyncEnabled() {
     const { keban_auto_sync } = await chrome.storage.local.get("keban_auto_sync");
     return keban_auto_sync !== false;
@@ -128,6 +134,7 @@
     const rejected = existing.filter((c) => c.status === "rejected" && c.origin !== "user");
     const { courseKey, entries: glossaryEntries } = await ensureCourseGlossary(db, cloudApi, info);
     const glossaryMatched = G.kebanPipeline.matchedGlossary(glossaryEntries, sub.items);
+    const prevDoc = await db.getDocument(key);
     const { segments, meta } = await G.kebanPipeline.generateDocument(info.part, sub.items, info.title, {
       rejectedCorrections: rejected,
       glossary: glossaryMatched,
@@ -140,10 +147,18 @@
         if (hit) r.glossaryId = hit.id;
       }
     }
+    const handledStatus = new Map();
+    for (const u of prevDoc?.meta?.unresolved_items || []) {
+      if (u && (u.status === "resolved" || u.status === "dismissed")) handledStatus.set(unresolvedKey(u), u.status);
+    }
     const unresolved = withUnresolvedUids([...(meta.unresolved_items || []), ...applied.unresolved]).map((u) => {
       const segId = u.source_segment_ids?.[0];
       const idx = segId ? G.kebanPipeline.segmentRawIndex(sub.items, segId) : -1;
-      return { ...u, status: u.status || "pending", time: idx >= 0 ? sub.items[idx].t : null };
+      return {
+        ...u,
+        status: handledStatus.get(unresolvedKey(u)) || u.status || "pending",
+        time: idx >= 0 ? sub.items[idx].t : null,
+      };
     });
     const now = Date.now();
     const changed = applied.records.length > 0;
@@ -218,5 +233,43 @@
     return { ok: true };
   }
 
-  G.kebanGen = { runDocument, runOutline };
+  // 单段重整理：只重跑该段覆盖的字幕区间，替换原段落（多段时首段沿用原 paragraph_id）
+  async function runRepair({ db, cloudApi, info, paragraphId }) {
+    const key = `${info.bvid}:${info.cid}`;
+    const subRec = await db.getSubtitle(key);
+    if (!subRec?.items?.length) throw new Error("未找到字幕，无法重新整理");
+    const doc = await db.getDocument(key);
+    if (!doc?.segments?.length) throw new Error("未找到精读文稿");
+    const idx = doc.segments.findIndex((s) => s.paragraph_id === paragraphId);
+    if (idx < 0) throw new Error("未找到对应的文稿段落");
+    const target = doc.segments[idx];
+    const cfg = await G.kebanLLM.getConfig();
+    const existing = await db.listCorrections(key);
+    const rejected = existing.filter((c) => c.status === "rejected" && c.origin !== "user");
+    const { entries: glossaryEntries } = await ensureCourseGlossary(db, cloudApi, info);
+    const glossaryMatched = G.kebanPipeline.matchedGlossary(glossaryEntries, subRec.items);
+    const { segments: fresh } = await G.kebanPipeline.regenerateSegment(
+      info.part,
+      subRec.items,
+      info.title,
+      target.source_segment_ids,
+      { rejectedCorrections: rejected, glossary: glossaryMatched },
+    );
+    let next = doc.segments.reduce(
+      (max, s) => Math.max(max, Number((/^p(\d+)$/.exec(s.paragraph_id || "") || [])[1] || 0)),
+      0,
+    );
+    fresh.forEach((s, i) => {
+      s.paragraph_id = i === 0 ? target.paragraph_id : "p" + String(++next).padStart(3, "0");
+    });
+    const segments = [...doc.segments.slice(0, idx), ...fresh, ...doc.segments.slice(idx + 1)];
+    await db.updateDocument(key, {
+      segments,
+      meta: { ...(doc.meta || {}), prompt_version: G.kebanPrompts.PROMPT_VERSION, model: cfg.model },
+    });
+    await db.markOutlineStale(key);
+    return { ok: true };
+  }
+
+  G.kebanGen = { runDocument, runOutline, runRepair };
 })();

@@ -90,7 +90,7 @@ async function cloudRequest(method, path, body, auth = true) {
 }
 
 // ---------- 后台生成任务（ADR 0020） ----------
-const GEN_MODE_LABELS = { all: "精读文稿与核心纲要", document: "精读文稿", outline: "核心纲要" };
+const GEN_MODE_LABELS = { document: "精读文稿", outline: "核心纲要", repair: "未整理段落" };
 
 // SW 冷启动时仍标记 running 的任务说明上次进程已终止，标为中断可重试
 (async () => {
@@ -130,7 +130,8 @@ async function runGenerationJob(payload, initialJob) {
     jobChain = jobChain.then(() => self.kebanDBCore.setJob(snapshot).catch(() => {}));
     broadcast(snapshot);
   };
-  const types = payload.mode === "all" ? ["document", "outline"] : [payload.mode || "document"];
+  const isRepair = payload.mode === "repair";
+  const types = isRepair ? [] : [payload.mode || "document"];
   const hasDoc = types.includes("document");
   const hasOutline = types.includes("outline");
   const docEnd = hasDoc ? (hasOutline ? 80 : 98) : 2;
@@ -140,6 +141,16 @@ async function runGenerationJob(payload, initialJob) {
   try {
     if (payload.course) {
       await self.kebanDBCore.saveCourse({ course: payload.course, episodes: payload.episodes || [] }).catch(() => {});
+    }
+    if (isRepair) {
+      updateJob({ phase: "document", percent: 10, message: "正在重新整理未整理段落" });
+      await self.kebanGen.runRepair({
+        db: self.kebanDBCore,
+        cloudApi: cloudRequest,
+        info: payload.info,
+        paragraphId: payload.paragraphId,
+      });
+      updateJob({ phase: "document", percent: 96, message: "重新整理完成" });
     }
     if (hasDoc) {
       await self.kebanGen.runDocument({
@@ -162,7 +173,7 @@ async function runGenerationJob(payload, initialJob) {
         db: self.kebanDBCore,
         cloudApi: cloudRequest,
         info: payload.info,
-        snapshot: payload.mode === "all" ? false : payload.snapshot !== false,
+        snapshot: payload.snapshot !== false,
         onProgress: ({ done, total }) => {
           const frac = total ? done / total : 0;
           const base = hasDoc ? docEnd : 2;
@@ -233,7 +244,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       const payload = msg.payload || {};
       if (!payload.videoKey || !payload.info?.bvid) throw new Error("缺少生成参数");
-      const mode = ["all", "document", "outline"].includes(payload.mode) ? payload.mode : "document";
+      const mode = ["document", "outline", "repair"].includes(payload.mode) ? payload.mode : "document";
       payload.mode = mode;
       const existing = await self.kebanDBCore.getJob(payload.videoKey);
       if (existing?.status === "running") return sendResponse({ ok: false, error: "这一集正在生成中", job: existing });
@@ -241,9 +252,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const doc = await self.kebanDBCore.getDocument(payload.videoKey);
         if (!doc?.segments?.length) return sendResponse({ ok: false, error: "需先生成精读文稿" });
       }
+      if (mode === "repair" && !payload.paragraphId) return sendResponse({ ok: false, error: "缺少段落标识" });
       const job = await self.kebanDBCore.setJob({
         videoKey: payload.videoKey,
         mode,
+        paragraphId: payload.paragraphId || null,
         status: "running",
         phase: "prep",
         percent: 2,

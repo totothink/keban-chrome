@@ -25,7 +25,9 @@
   let outlineDraft = null;
   let editState = null;
   let docSel = null;
-  let correctionsOpen = false; // 纠错与存疑默认折叠
+  let proofreadOpen = false; // 独立校对视图（不是听课/预复习场景）
+  let proofreadTab = "pending"; // 校对视图页签：pending 待处理 | done 已处理
+  let pendingUnresolvedCtx = null; // 多候选选行时暂存的存疑上下文 { uid, candidate, originalText }
   let outlineUnresolvedOpen = false; // 纲要待核实默认折叠
   let notes = []; // 本集笔记（疑问 / 重点 / 想法，ADR 0018）
   let noteEditingId = null;
@@ -127,7 +129,11 @@
     return NOTE_KINDS[kind]?.label || kind;
   }
   const PLAY_RATES = [1, 1.25, 1.5, 2];
-  const JOB_MODE_LABELS = { all: "精读文稿与核心纲要", document: "精读文稿", outline: "核心纲要" };
+  const JOB_MODE_LABELS = {
+    document: "精读文稿",
+    outline: "核心纲要",
+    repair: "未整理段落",
+  };
   function formatRate(r) {
     return { 1: "1.0x", 1.25: "1.25x", 1.5: "1.5x", 2: "2.0x" }[r] || `${r}x`;
   }
@@ -269,7 +275,7 @@
 
   // ---------- 阅读进度（读到哪一段）+ episode_finish ----------
   function isDocViewActive() {
-    return !!docSegments && scene === "listen";
+    return !!docSegments && scene === "listen" && !proofreadOpen;
   }
 
   function currentDocParagraph() {
@@ -757,7 +763,9 @@
     wasPlaying = false;
     flushReadingChunk();
     persistProgress(snapshotProgress());
+    const prevKeyForView = lastInfo ? `${lastInfo.bvid}:${lastInfo.cid}` : null;
     const info = await send({ type: "GET_PAGE_INFO" });
+    if (prevKeyForView && info?.ok && prevKeyForView !== `${info.bvid}:${info.cid}`) proofreadOpen = false;
     docActiveIdx = -1; // 换视频后重置段落高亮
     docExpanded = {}; // 换视频后重置段落展开状态
     fromPublic = { subtitle: false, document: false, outline: false };
@@ -782,6 +790,7 @@
       const study = await send({ type: "GET_STUDY_STATE", bvid: info.bvid, cid: info.cid });
       if (study?.ok && !study.confirmed) {
         needsStudy = true;
+        proofreadOpen = false;
         pageReady = false;
         subs = [];
         subsNeedLogin = false;
@@ -844,7 +853,7 @@
       docManuallyEdited = !!d?.manuallyEdited;
       hasPrevious = !!d?.hasPrevious;
       corrections = d?.ok && Array.isArray(d.corrections) ? d.corrections : [];
-      unresolved = d?.ok && Array.isArray(d.unresolved) ? d.unresolved.filter(isOpenUnresolved) : [];
+      unresolved = d?.ok && Array.isArray(d.unresolved) ? d.unresolved : [];
       const o = await send({ type: "GET_OUTLINE", bvid: info.bvid, cid: info.cid });
       outlineNodes = o?.ok ? normalizeOutlineShape(o.nodes) : null;
       fromPublic.outline = !!o?.fromPublic;
@@ -891,6 +900,7 @@
       pendingRestoreProgress = await fetchProgressWithDownlink(info);
     } else {
       needsStudy = false;
+      proofreadOpen = false;
       el("status").textContent = info?.error || "未识别";
       el("status").title = info?.error || "";
       el("video").textContent = "未识别视频";
@@ -1011,41 +1021,83 @@
     return `<button class="watch" data-seek-video="${time}" type="button">定位视频</button>`;
   }
 
-  function correctionsHtml() {
-    const active = corrections.filter((c) => c.origin !== "user" && (c.status === "applied" || c.status === "confirmed"));
-    const unresolvedVisible = unresolved.filter(isOpenUnresolved);
-    if (!active.length && !unresolvedVisible.length) return "";
-    const pending = active.filter((c) => c.status === "applied").length;
-    const corrItems = active.map((c) => {
+  function unresolvedKind(u) {
+    return u && (u.kind === "glossary" || u.kind === "concept") ? u.kind : "asr";
+  }
+  function unresolvedKindLabel(u) {
+    return { asr: "字幕", glossary: "术语表", concept: "概念" }[unresolvedKind(u)];
+  }
+  function unresolvedItemHtml(u) {
+    const kind = unresolvedKind(u);
+    const t = segTime(u.source_segment_ids?.[0], u.time);
+    const interps =
+      kind === "asr" && Array.isArray(u.possible_interpretations)
+        ? u.possible_interpretations.filter((x) => typeof x === "string" && x.trim())
+        : [];
+    const chips = interps.length
+      ? `<div class="corr-interps">可能：${interps
+          .map(
+            (x) =>
+              `<button class="watch" data-pick-interp="${escHtml(u.uid)}" data-interp="${escHtml(x)}" type="button">${escHtml(x)}</button>`,
+          )
+          .join(" ")}</div>`
+      : "";
+    const actions =
+      kind === "asr"
+        ? `<button class="watch" data-edit-unresolved="${escHtml(u.uid)}" type="button">改字</button><button class="watch" data-dismiss-unresolved="${escHtml(u.uid)}" type="button">保留原样</button>`
+        : `<button class="watch" data-dismiss-unresolved="${escHtml(u.uid)}" type="button">保留原样</button>`;
+    return `<div class="corr-item">
+        <div class="corr-line"><span class="corr-tag unresolved">待核实 · ${unresolvedKindLabel(u)}</span>${t !== null ? `<span class="corr-time">${fmt(t)}</span>` : ""}${seekVideoBtn(t)}</div>
+        <div class="corr-text">${escHtml(u.original_text)}</div>
+        ${u.reason ? `<div class="corr-reason">${escHtml(u.reason)}</div>` : ""}
+        ${chips}
+        <div class="corr-actions">${actions}</div>
+      </div>`;
+  }
+  function handledUnresolvedHtml(u) {
+    const handled = u.status === "resolved";
+    const t = segTime(u.source_segment_ids?.[0], u.time);
+    return `<div class="corr-item">
+        <div class="corr-line"><span class="corr-tag ${handled ? "ok" : "pending"}">${handled ? "已修改" : "保留原样"}</span><span>${unresolvedKindLabel(u)}</span>${t !== null ? `<span class="corr-time">${fmt(t)}</span>` : ""}${seekVideoBtn(t)}</div>
+        <div class="corr-text">${escHtml(u.original_text)}</div>
+        ${u.reason ? `<div class="corr-reason">${escHtml(u.reason)}</div>` : ""}
+        <div class="corr-actions"><button class="watch" data-reopen-unresolved="${escHtml(u.uid)}" type="button">重新打开</button></div>
+      </div>`;
+  }
+
+  function correctionsHtml(tab = "pending") {
+    const active = corrections
+      .filter((c) => c.status === "applied" || c.status === "confirmed")
+      .map((c) => ({ c, t: segTime(c.segmentId, c.time) }))
+      .sort((a, b) => {
+        const ta = Number.isFinite(a.t) ? a.t : Infinity;
+        const tb = Number.isFinite(b.t) ? b.t : Infinity;
+        if (ta !== tb) return ta - tb;
+        return (Number(a.c.id) || 0) - (Number(b.c.id) || 0);
+      })
+      .map((x) => x.c);
+    const corrItemHtml = (c) => {
       const confirmed = c.status === "confirmed";
       const t = segTime(c.segmentId, c.time);
-      const source = c.origin === "glossary" ? "术语表" : "模型";
+      const source = c.origin === "glossary" ? "术语表" : c.origin === "user" ? "手动" : "模型";
       return `<div class="corr-item">
         <div class="corr-line"><span class="corr-tag ${confirmed ? "ok" : "pending"}">${confirmed ? "已确认" : "待确认"}</span>${t !== null ? `<span class="corr-time">${fmt(t)}</span>` : ""}${seekVideoBtn(t)}<span class="corr-source">${source}</span></div>
         <div class="corr-text"><span class="corr-before">${escHtml(c.before)}</span> → <span class="corr-after">${escHtml(c.after)}</span></div>
         ${c.reason ? `<div class="corr-reason">${escHtml(c.reason)}</div>` : ""}
-        <div class="corr-actions">${confirmed ? "" : `<button class="watch" data-confirm-corr="${c.id}" type="button">确认</button>`}<button class="watch" data-reject-corr="${c.id}" type="button">撤销</button></div>
+        <div class="corr-actions">${confirmed ? "" : `<button class="watch" data-confirm-corr="${c.id}" type="button">确认</button>`}<button class="watch" data-edit-corr="${c.id}" type="button">改字</button><button class="watch" data-reject-corr="${c.id}" type="button">撤销</button></div>
       </div>`;
-    });
-    const unresolvedItems = unresolvedVisible.map((u) => {
-      const t = segTime(u.source_segment_ids?.[0], u.time);
-      return `<div class="corr-item">
-        <div class="corr-line"><span class="corr-tag unresolved">待核实</span>${t !== null ? `<span class="corr-time">${fmt(t)}</span>` : ""}${seekVideoBtn(t)}</div>
-        <div class="corr-text">${escHtml(u.original_text)}</div>
-        ${u.reason ? `<div class="corr-reason">${escHtml(u.reason)}</div>` : ""}
-        <div class="corr-actions"><button class="watch" data-edit-unresolved="${escHtml(u.uid)}" type="button">改字</button><button class="watch" data-resolve-unresolved="${escHtml(u.uid)}" type="button">已修改</button><button class="watch" data-dismiss-unresolved="${escHtml(u.uid)}" type="button">保留原样</button></div>
-      </div>`;
-    });
-    const summaryParts = [];
-    if (pending) summaryParts.push(`${pending} 条待确认`);
-    if (unresolvedVisible.length) summaryParts.push(`${unresolvedVisible.length} 处待核实`);
-    if (!summaryParts.length) summaryParts.push(`已确认 ${active.length} 条`);
-    return `<div class="corr-panel">
-      <button class="corr-head fold-toggle" id="correctionsToggle" type="button">
-        <span>纠错与存疑 · ${summaryParts.join(" · ")}</span><span class="fold-arrow">${correctionsOpen ? "▾" : "▸"}</span>
-      </button>
-      ${correctionsOpen ? `<div class="fold-body">${corrItems.join("")}${unresolvedItems.join("")}</div>` : ""}
-    </div>`;
+    };
+    const unresolvedOpen = unresolved.filter(isOpenUnresolved);
+    const unresolvedHandled = unresolved.filter((u) => !isOpenUnresolved(u));
+    if (tab === "done") {
+      const doneCorr = active.filter((c) => c.status === "confirmed");
+      const body = `${doneCorr.map(corrItemHtml).join("")}${unresolvedHandled.map(handledUnresolvedHtml).join("")}`;
+      return body || '<div class="empty">暂无已处理记录</div>';
+    }
+    const pendingCorr = active.filter((c) => c.status === "applied");
+    const tip = pendingCorr.length ? '<div class="sub-tip">AI 已自动修改本地字幕，确认无误点确认，改错点撤销</div>' : "";
+    const body = `${pendingCorr.map(corrItemHtml).join("")}${unresolvedOpen.map(unresolvedItemHtml).join("")}`;
+    return body ? `${tip}${body}` : '<div class="empty">待处理已清空，可切到「已处理」查看或撤回</div>';
   }
 
   // 仅在 docSegments 存在时调用（无文稿的生成引导在 render() 的听课分支）
@@ -1061,14 +1113,44 @@
         .map((d, i) => {
           const open = docExpanded[i] === true;
           return `
-        <div class="doc-line${open ? " expanded" : ""}${i === docActiveIdx ? " active" : ""}" data-doc-idx="${i}">
-          <div class="doc-title">${d.title} <button class="watch" data-dt="${d.start}" type="button">观看</button> <button class="watch" data-doc-toggle="${i}" type="button">${open ? "收起" : "展开"}</button> <button class="watch" data-edit-doc="${i}" type="button">编辑</button>${docNoteMarksHtml(d.paragraph_id)}</div>
+        <div class="doc-line${open ? " expanded" : ""}${i === docActiveIdx ? " active" : ""}${d.fallback ? " fallback" : ""}" data-doc-idx="${i}">
+          <div class="doc-title">${d.title}${d.fallback ? ' <span class="stale-mark">未整理</span>' : ""} <button class="watch" data-dt="${d.start}" type="button">观看</button> <button class="watch" data-doc-toggle="${i}" type="button">${open ? "收起" : "展开"}</button> <button class="watch" data-edit-doc="${i}" type="button">编辑</button>${d.fallback ? ` <button class="watch" data-repair-doc="${i}" type="button">重新整理</button> <button class="watch" data-delete-doc="${i}" type="button">删除</button>` : ""}${docNoteMarksHtml(d.paragraph_id)}</div>
           <div class="card-meta">${fmt(d.start)}–${fmt(d.end)}</div>
           <div class="card-body doc-body">${renderDocBody(d)}</div>
         </div>`;
         })
         .join("")}
-      ${correctionsHtml()}`;
+      ${proofreadEntryHtml()}`;
+  }
+
+  function proofreadEntryHtml() {
+    if (!corrections.length && !unresolved.length) return "";
+    const pendingCorr = corrections.filter((c) => c.status === "applied").length;
+    const openUnresolved = unresolved.filter(isOpenUnresolved).length;
+    const parts = [];
+    if (pendingCorr) parts.push(`${pendingCorr} 条待确认`);
+    if (openUnresolved) parts.push(`${openUnresolved} 处待核实`);
+    const label = parts.length ? `纠错与存疑 · ${parts.join(" · ")}` : "纠错与存疑";
+    return `<div class="corr-entry"><button class="watch" data-open-proofread type="button">${label} ›</button></div>`;
+  }
+
+  function proofreadViewHtml() {
+    const pendingCount =
+      corrections.filter((c) => c.status === "applied").length + unresolved.filter(isOpenUnresolved).length;
+    const doneCount =
+      corrections.filter((c) => c.status === "confirmed").length + unresolved.filter((u) => !isOpenUnresolved(u)).length;
+    const tab = proofreadTab === "done" ? "done" : "pending";
+    return `<div class="proofread-head">
+        <div class="proofread-bar">
+          <button class="btn" id="proofreadBack" type="button">← 返回</button>
+          <span class="proofread-title">校对 · 纠错与存疑</span>
+        </div>
+        <div class="proofread-tabs">
+          <button class="proofread-tab${tab === "pending" ? " active" : ""}" data-proofread-tab="pending" type="button">待处理 ${pendingCount}</button>
+          <button class="proofread-tab${tab === "done" ? " active" : ""}" data-proofread-tab="done" type="button">已处理 ${doneCount}</button>
+        </div>
+      </div>
+      <div class="card">${correctionsHtml(tab)}</div>`;
   }
 
   function exportMarkdown() {
@@ -1083,6 +1165,7 @@
     ];
     docSegments.forEach((d) => {
       lines.push(`## ${d.title}  \`(${fmt(d.start)}–${fmt(d.end)})\``);
+      if (d.fallback) lines.push("", "> 未整理：本段为原始字幕，尚未经 AI 整理");
       lines.push("");
       (d.body || d.content).split("\n").forEach((p) => p.trim() && lines.push(p.trim()));
       lines.push("");
@@ -1716,10 +1799,17 @@
         </div>`;
       return;
     }
-    el("sceneBar").style.display = "flex";
+    el("sceneBar").style.display = proofreadOpen ? "none" : "flex";
     el("playBar").style.display = pageReady ? "flex" : "none";
     updatePlayBar();
     updateSceneBar();
+    if (proofreadOpen) {
+      hideFollowBack();
+      el("body").innerHTML = proofreadViewHtml();
+      fitExpandButtons();
+      applyPendingProgress();
+      return;
+    }
     if (scene === "review") {
       hideFollowBack();
       const outlineJob = jobForOutline();
@@ -1735,9 +1825,9 @@
         docCard = `<div class="card-head">精读文稿</div>${jobProgressCardHtml()}`;
       } else {
         docCard = `
-            <div class="card-head">精读文稿 <button class="btn" id="genContent" type="button">生成</button></div>
+            <div class="card-head">精读文稿 <button class="btn" id="genContent" data-gen="document" type="button">生成</button></div>
             <div class="card-meta">由 AI 从字幕整理 · 点击「观看」定位</div>
-            <div class="card-body">点击「生成」整理当前视频的授课实录，并同时生成核心纲要。</div>
+            <div class="card-body">点击「生成」整理当前视频的授课实录；生成并确认后再生成核心纲要。</div>
             ${noApiKeyHintHtml()}`;
       }
       body.innerHTML = `
@@ -2029,9 +2119,9 @@
   }
 
   // ---------- 后台生成（ADR 0020）：点生成只启动任务，进度与结果由 job 事件驱动 ----------
-  async function startGeneration(mode, { snapshot = true } = {}) {
+  async function startGeneration(mode, { snapshot = true, paragraphId = null } = {}) {
     if (job?.status === "running") return;
-    const r = await send({ type: "START_GENERATION", mode, snapshot });
+    const r = await send({ type: "START_GENERATION", mode, snapshot, paragraphId });
     if (r?.ok) {
       const key = lastInfo ? `${lastInfo.bvid}:${lastInfo.cid}` : "";
       job = r.job || { videoKey: key, mode, status: "running", phase: "prep", percent: 2, message: "准备中…" };
@@ -2044,12 +2134,6 @@
         render();
       }
     }
-  }
-
-  function generateAll() {
-    if (job?.status === "running") return;
-    if (docSegments) return generateDocument();
-    return startGeneration("all");
   }
 
   function generateDocument() {
@@ -2091,7 +2175,7 @@
 
   function onGenerationDone(mode) {
     job = null;
-    const text = mode === "all" ? "文稿与纲要已生成" : mode === "outline" ? "核心纲要已生成" : "文稿已生成";
+    const text = mode === "repair" ? "未整理段落已重新整理" : mode === "outline" ? "核心纲要已生成" : "文稿已生成";
     pendingGenDoneText = text;
     if (isTypingInPanel()) {
       pendingGenDone = true;
@@ -2148,7 +2232,7 @@
   }
 
   function jobForOutline() {
-    return job && (job.mode === "all" || job.mode === "outline") ? job : null;
+    return job && job.mode === "outline" ? job : null;
   }
 
   function restorePreviousFlow() {
@@ -2183,9 +2267,14 @@
     if (r?.ok) {
       if (Array.isArray(r.subtitles)) subs = r.subtitles;
       if (Array.isArray(r.corrections)) corrections = r.corrections;
-      docStale = !!docSegments;
+      if (r.docSynced && Array.isArray(r.segments)) docSegments = r.segments;
+      docStale = !r.docSynced && !!docSegments;
       docStaleIgnored = false;
-      el("status").textContent = docStale ? "已撤销纠错，文稿待重新生成" : "已撤销纠错";
+      el("status").textContent = r.docSynced
+        ? "已恢复原文，文稿已同步"
+        : docStale
+          ? "已恢复原文，文稿待重新生成"
+          : "已撤销纠错";
       render();
     } else {
       el("status").textContent = (r && r.error) || "撤销失败";
@@ -2205,8 +2294,9 @@
   async function resolveUnresolved(uid, status) {
     const r = await send({ type: "RESOLVE_UNRESOLVED", uid, status });
     if (r?.ok) {
-      unresolved = (r.unresolved || unresolved).filter(isOpenUnresolved);
-      el("status").textContent = status === "resolved" ? "已标记为已修改" : "已保留原样";
+      unresolved = r.unresolved || unresolved;
+      el("status").textContent =
+        status === "resolved" ? "已标记为已修改" : status === "pending" ? "已重新打开待核实" : "已保留原样";
       render();
     } else {
       el("status").textContent = (r && r.error) || "操作失败";
@@ -2234,7 +2324,15 @@
     return -1;
   }
 
-  async function locateUnresolved(uid) {
+  function applyCandidateToText(text, original, candidate) {
+    const orig = String(original || "").trim();
+    const cand = String(candidate || "").trim();
+    if (!cand) return text;
+    if (orig && text.includes(orig)) return text.replace(orig, cand);
+    return text;
+  }
+
+  async function locateUnresolved(uid, candidate = null) {
     const u = unresolved.find((x) => x.uid === uid);
     if (!u) return;
     const segmentIds = u.source_segment_ids || [];
@@ -2251,9 +2349,36 @@
       const idx = await findSubtitleIndex("", u.time);
       if (idx >= 0) candidates = [{ index: idx, t: subs[idx].t, text: subs[idx].text }];
     }
-    if (candidates.length === 1) openEditModal({ mode: "sub", index: candidates[0].index });
-    else if (candidates.length > 1) openEditModal({ mode: "candidates", candidates, query: u.original_text || "" });
-    else el("status").textContent = "未在字幕中找到对应行，可直接编辑文稿";
+    if (candidates.length === 1) {
+      const idx = candidates[0].index;
+      const prefill = candidate ? applyCandidateToText(subs[idx].text, u.original_text, candidate) : null;
+      openEditModal({ mode: "sub", index: idx, prefill, unresolvedUid: uid });
+    } else if (candidates.length > 1) {
+      pendingUnresolvedCtx = { uid, candidate, originalText: u.original_text || "" };
+      openEditModal({ mode: "candidates", candidates, query: u.original_text || "" });
+    } else el("status").textContent = "未在字幕中找到对应行，可直接编辑文稿";
+  }
+
+  function editCorrectionSubtitle(cid) {
+    const c = corrections.find((x) => String(x.id) === String(cid));
+    if (!c) return;
+    let idx = subs.findIndex((s) => s && s.id === c.segmentId);
+    if (idx < 0 && Number.isFinite(c.time)) {
+      let bestDiff = Infinity;
+      subs.forEach((s, i) => {
+        const d = Math.abs(s.t - c.time);
+        if (d < bestDiff) {
+          bestDiff = d;
+          idx = i;
+        }
+      });
+      if (bestDiff > 10) idx = -1;
+    }
+    if (idx < 0) {
+      el("status").textContent = "未找到对应字幕行";
+      return;
+    }
+    openEditModal({ mode: "sub", index: idx });
   }
 
   function openEditModal(state) {
@@ -2281,7 +2406,7 @@
       el("editTitle").textContent = "修改字幕";
       el("editMeta").textContent = `${fmt(s.t)} · 清空内容保存需确认后删除该字幕行`;
       el("editField1").style.display = "";
-      el("editInput").value = s.text;
+      el("editInput").value = state.prefill != null ? state.prefill : s.text;
       el("editSave").style.display = "";
     } else if (state.mode === "doc") {
       const d = docSegments && docSegments[state.index];
@@ -2325,6 +2450,7 @@
 
   function closeEditModal() {
     editState = null;
+    pendingUnresolvedCtx = null;
     el("editMask").style.display = "none";
   }
 
@@ -2355,25 +2481,44 @@
     }
     const text = el("editInput").value.trim();
     if (editState.mode === "sub") {
+      if (subs[editState.index] && text === subs[editState.index].text) {
+        closeEditModal();
+        el("status").textContent = "未修改";
+        return;
+      }
       if (!text) {
         const index = editState.index;
         closeEditModal();
         confirmDeleteSubtitle(index);
         return;
       }
+      const unresolvedUid = editState.unresolvedUid || null;
       const r = await send({ type: "EDIT_SUBTITLE_LINE", index: editState.index, text });
       if (r?.ok) {
         if (Array.isArray(r.subtitles)) subs = r.subtitles;
         if (Array.isArray(r.corrections)) corrections = r.corrections;
         const deleted = r.removedId !== undefined;
         if (deleted) activeIdx = -1;
-        docStale = !!(r.docStale || docSegments);
+        if (!deleted && r.docSynced && Array.isArray(r.segments)) docSegments = r.segments;
+        docStale = !deleted && !r.docSynced && !!(r.docStale || docSegments);
         docStaleIgnored = false;
         if (r.outlineStale) outlineStale = true;
+        let handledNote = "";
+        if (!deleted && unresolvedUid) {
+          const rr = await send({ type: "RESOLVE_UNRESOLVED", uid: unresolvedUid, status: "resolved" });
+          if (rr?.ok) {
+            unresolved = rr.unresolved || unresolved;
+            handledNote = "，存疑已标为已修改";
+          }
+        }
         closeEditModal();
-        el("status").textContent = deleted
-          ? docStale ? "字幕行已删除，文稿待重新生成" : "字幕行已删除"
-          : docStale ? "字幕已修改，文稿待重新生成" : "字幕已修改";
+        let msg;
+        if (deleted) msg = docStale ? "字幕行已删除，文稿待重新生成" : "字幕行已删除";
+        else if (r.docSynced) msg = "字幕已修改，文稿已同步";
+        else if (Array.isArray(r.unsyncedTitles) && r.unsyncedTitles.length) {
+          msg = `字幕已修改；文稿段落「${r.unsyncedTitles[0]}」未自动同步，可点该段编辑`;
+        } else msg = docStale ? "字幕已修改，文稿待重新生成" : "字幕已修改";
+        el("status").textContent = msg + handledNote;
         render();
       } else {
         el("status").textContent = (r && r.error) || "保存失败";
@@ -2565,8 +2710,20 @@
   // 委托挂 document：头部登录按钮等元素在 #body 内容容器之外
   document.addEventListener("click", (e) => {
     interactedSinceRefresh = true;
-    if (e.target.closest("#correctionsToggle")) {
-      correctionsOpen = !correctionsOpen;
+    if (e.target.closest("#proofreadBack")) {
+      proofreadOpen = false;
+      render();
+      return;
+    }
+    if (e.target.closest("[data-open-proofread]")) {
+      proofreadOpen = true;
+      proofreadTab = "pending";
+      render();
+      return;
+    }
+    const proofreadTabBtn = e.target.closest("[data-proofread-tab]");
+    if (proofreadTabBtn) {
+      proofreadTab = proofreadTabBtn.dataset.proofreadTab === "done" ? "done" : "pending";
       render();
       return;
     }
@@ -2576,7 +2733,7 @@
       return;
     }
     if (e.target.closest("#jobRetry")) {
-      startGeneration(job?.mode || "document", { snapshot: true });
+      startGeneration(job?.mode || "document", { snapshot: true, paragraphId: job?.paragraphId || null });
       return;
     }
     if (e.target.closest("#docFontBtn")) {
@@ -2696,16 +2853,15 @@
     if (e.target.closest("#genContent") || e.target.closest("#regenContent") || e.target.closest("#staleRegen")) {
       const btn =
         e.target.closest("#genContent") || e.target.closest("#regenContent") || e.target.closest("#staleRegen");
-      const mode = btn.dataset.gen || "all";
+      const mode = btn.dataset.gen || (docSegments ? "outline" : "document");
       track("generate_click", {
         payload: {
           type: "content",
           action: btn.id === "regenContent" || btn.id === "staleRegen" ? "regenerate" : "generate",
         },
       });
-      if (mode === "doc") generateDocument();
-      else if (mode === "outline") generateOutline();
-      else generateAll();
+      if (mode === "outline") generateOutline();
+      else generateDocument();
       return;
     }
     if (e.target.closest("#ignoreDocStale")) {
@@ -2735,19 +2891,29 @@
       rejectCorrection(rejectBtn.dataset.rejectCorr);
       return;
     }
+    const editCorrBtn = e.target.closest("[data-edit-corr]");
+    if (editCorrBtn) {
+      editCorrectionSubtitle(editCorrBtn.dataset.editCorr);
+      return;
+    }
     const editUnresolvedBtn = e.target.closest("[data-edit-unresolved]");
     if (editUnresolvedBtn) {
       locateUnresolved(editUnresolvedBtn.dataset.editUnresolved);
       return;
     }
+    const pickInterpBtn = e.target.closest("[data-pick-interp]");
+    if (pickInterpBtn) {
+      locateUnresolved(pickInterpBtn.dataset.pickInterp, pickInterpBtn.dataset.interp);
+      return;
+    }
+    const reopenBtn = e.target.closest("[data-reopen-unresolved]");
+    if (reopenBtn) {
+      resolveUnresolved(reopenBtn.dataset.reopenUnresolved, "pending");
+      return;
+    }
     const seekBtn = e.target.closest("[data-seek-video]");
     if (seekBtn) {
       send({ type: "SEEK_TO", time: Number(seekBtn.dataset.seekVideo) });
-      return;
-    }
-    const resolveUnresolvedBtn = e.target.closest("[data-resolve-unresolved]");
-    if (resolveUnresolvedBtn) {
-      resolveUnresolved(resolveUnresolvedBtn.dataset.resolveUnresolved, "resolved");
       return;
     }
     const dismissBtn = e.target.closest("[data-dismiss-unresolved]");
@@ -2770,9 +2936,44 @@
       openEditModal({ mode: "doc", index: Number(editDocBtn.dataset.editDoc) });
       return;
     }
+    const repairDocBtn = e.target.closest("[data-repair-doc]");
+    if (repairDocBtn) {
+      const seg = (docSegments || [])[Number(repairDocBtn.dataset.repairDoc)];
+      if (seg) startGeneration("repair", { snapshot: false, paragraphId: seg.paragraph_id });
+      return;
+    }
+    const deleteDocBtn = e.target.closest("[data-delete-doc]");
+    if (deleteDocBtn) {
+      const seg = (docSegments || [])[Number(deleteDocBtn.dataset.deleteDoc)];
+      if (!seg) return;
+      openConfirm({
+        title: "删除未整理段落",
+        text: "从文稿中移除这段未整理字幕？只删段落，不删字幕行；纲要会标待更新。",
+        okText: "删除",
+        onOk: async () => {
+          const r = await send({ type: "DELETE_DOC_SEGMENT", paragraphId: seg.paragraph_id });
+          if (r?.ok) {
+            if (Array.isArray(r.segments)) docSegments = r.segments;
+            if (outlineNodes) outlineStale = true;
+            el("status").textContent = "已删除未整理段落";
+            render();
+          } else {
+            el("status").textContent = (r && r.error) || "删除失败";
+          }
+        },
+      });
+      return;
+    }
     const pickSubBtn = e.target.closest("[data-pick-sub]");
     if (pickSubBtn) {
-      openEditModal({ mode: "sub", index: Number(pickSubBtn.dataset.pickSub) });
+      const index = Number(pickSubBtn.dataset.pickSub);
+      const ctx = pendingUnresolvedCtx;
+      pendingUnresolvedCtx = null;
+      const prefill =
+        ctx && ctx.candidate
+          ? applyCandidateToText((subs[index] && subs[index].text) || "", ctx.originalText, ctx.candidate)
+          : null;
+      openEditModal({ mode: "sub", index, prefill, unresolvedUid: ctx ? ctx.uid : null });
       return;
     }
     if (e.target.closest("[data-regen-content]")) {

@@ -12,7 +12,7 @@ B 站高校公开课学习辅助：原始字幕 → **精读文稿**（整理后
 2. 解压到一个固定目录，得到 `keban-extension/` 文件夹（内含 `manifest.json`）
 3. Chrome 打开 `chrome://extensions`（Edge 打开 `edge://extensions`），开启右上角**开发者模式**
 4. 点击**加载已解压的扩展程序**，选择 `keban-extension/` 文件夹
-5. 工具栏固定「课伴」图标，打开任意 B 站视频页面，点击工具栏图标即打开侧边栏并确认「听课」这门课（记课程级听课状态，不注入页面 DOM）。侧边栏分两个场景：【听课】看精读文稿 + 字幕流，【预复习】只看核心纲要；听课场景有播放控制条（暂停/继续、回退 5 秒、重听本段、倍速、截屏、当前时间）、文稿跟随播放自动滚动（手动滚动后 6 秒恢复）、文稿字号档位；生成文稿/纲要在后台 service worker 中进行，可继续听课记笔记，进度显示在文稿卡；文稿里划选文字可一键记为 `? 疑问`、`★ 重点`、`想法`（本集笔记，预复习时回顾）或 `编辑` 该段文字；顶部「视频字幕」开关控制叠加在视频画面上的上一句 / 当前句 / 下一句字幕层（与场景无关，默认开，无字幕的集置灰）。侧边栏已开着切到另一门未听课的课时显示空态「开始听课」，点面板内按钮（或再点一次图标）即可；侧边栏右上「☰」菜单里有账户（登录/同步/退出）、本机内容（管理页：按课程查看 / 删除 / zip 备份 / 导入备份）和课伴设置（API Key / 模型；未配置时菜单按钮带橙点、生成区与状态栏可直达）
+5. 工具栏固定「课伴」图标，打开任意 B 站视频页面，点击工具栏图标即打开侧边栏并确认「听课」这门课（记课程级听课状态，不注入页面 DOM）。侧边栏分两个场景：【听课】看精读文稿 + 字幕流，【预复习】只看核心纲要；纠错与存疑是独立「校对」视图（非场景页签，从文稿卡底部入口进入，不触发文稿跟随滚动）；听课场景有播放控制条（暂停/继续、回退 5 秒、重听本段、倍速、截屏、当前时间）、文稿跟随播放自动滚动（手动滚动后 6 秒恢复）、文稿字号档位；生成文稿/纲要在后台 service worker 中进行，可继续听课记笔记，进度显示在文稿卡；文稿里划选文字可一键记为 `? 疑问`、`★ 重点`、`想法`（本集笔记，预复习时回顾）或 `编辑` 该段文字；顶部「视频字幕」开关控制叠加在视频画面上的上一句 / 当前句 / 下一句字幕层（与场景无关，默认开，无字幕的集置灰）。侧边栏已开着切到另一门未听课的课时显示空态「开始听课」，点面板内按钮（或再点一次图标）即可；侧边栏右上「☰」菜单里有账户（登录/同步/退出）、本机内容（管理页：按课程查看 / 删除 / zip 备份 / 导入备份）和课伴设置（API Key / 模型；未配置时菜单按钮带橙点、生成区与状态栏可直达）
 
 更新：下载新版 zip 覆盖原文件夹内容 → 回到扩展页点课伴卡片上的**刷新**按钮 → 刷新 B 站页面。登录状态与本地数据保留。
 
@@ -98,11 +98,11 @@ npm run pack       # 打包发布 zip 到 dist/（含 SHA256）
 
 - **溯源链**：字幕行持久编号（`id: s0001..`，ADR 0021）→ 精读文稿段落（paragraph_id + source_segment_ids）→ 核心纲要节点（paragraph_ids）；程序校验所有引用真实存在，非法引用丢弃并重试
 - **时间戳程序反查**：模型不输出时间，start/end 由程序按 id 从字幕索引计算（防幻觉）
-- **纠错落字幕层**：LLM 按课程名 + 字幕上下文推断纠错；high 置信度纠错校验原文命中后应用到当前字幕行，并写入 `corrections` 纠错账本（before/after、origin、status）；medium/low 保留原样进 `unresolved_items` 存疑清单；用户可确认/撤销，撤销后文稿/纲要标记待更新；用户字幕行内改字为 `origin=user`
+- **纠错落字幕层**：LLM 按课程名 + 字幕上下文推断纠错；high 置信度纠错校验原文命中后应用到当前字幕行，并写入 `corrections` 纠错账本（before/after、origin、status）；medium/low 保留原样进 `unresolved_items` 存疑清单（`kind: asr/glossary/concept`，asr 可改字+候选词，术语表/概念类只提示）；用户可确认/改字/撤销，字幕文本变更（改字/撤销）尝试精确替换引用该字幕的文稿段落并清除待更新，替换不到则提示手动编辑；存疑改字保存后自动标已处理，已处理项可重新打开；重新生成按稳定 key 保留已处理状态；用户字幕行内改字为 `origin=user`
 - **术语表**：服务端课程公共术语表首次打开课程时作为默认种子；个人课程术语表本地 IndexedDB 保存（登录同步私有云）；模型新词 `suggested`，用户确认后 `confirmed` 才强约束注入；注入时只匹配当前视频字幕命中的条目
 - **漏句初筛**：拉取平台字幕时检测时间戳间隙（≥30s）疑似区间，用户听片段确认；`suspect` 不阻断生成，跳过生成标记基于未确认字幕；确认漏句引导下载音频/外部转写/整份上传替换
-- **同组生成**：一次生成连续调用文稿、纲要，两者都成功才原子保存替换当前内容；失败保留当前内容
-- **长内容分块与完整性**：单次文稿调用输入上限 3000 字（按停顿与字符上限切块、批次间不重叠）；模型输出被截断或有遗漏段时，按未被任何段落引用的字幕区间（新调用上限 1500 字）补生成，仍不全则对半拆分递归补全；除片尾 <30 条小尾巴外，最终仍有字幕未被覆盖则生成失败报错（不静默保存残缺文稿）
+- **文稿与纲要解耦**（ADR 0024）：生成文稿只生成文稿，生成完成后再单独生成核心纲要（避免基于仍需处理的文稿白跑一次整篇纲要调用）；失败保留当前内容
+- **长内容分单元与完整性**：文稿按 1500 字以内的单元生成（停顿 >4s 切块，超限长块切在窗口内最大停顿处）；每次调用只认本单元字幕 id，未覆盖区间对半拆小重试，拆到最小仍失败由程序生成「原始字幕（未整理）」兜底段（`fallback: true`，可在文稿里单段「重新整理」或「删除」），不再因模型漏段让整任务失败（片尾 <30 条小尾巴仍豁免；模型可用 `skipped_segment_ids` 声明寒暄/休息等非讲授短句，程序只接受 ≤5 条且 ≤60 字、总占比 ≤10% 的连续段）；相邻单元带上一单元末尾不可引用前文，模型标 `continues_previous` 时程序合并两段防边界断段；纠错/术语提取拆为独立的整篇一次调用（PROMPT_VERSION 1.10）
 - **JSON 容错**：`llm.js` 的 `extractJson` 依次尝试——多结束位置、格式瑕疵修复（尾逗号/缺冒号/未引号键）、括号栈补全截断；失败时带上下文重试一次
 
 ## 数据模型
@@ -112,7 +112,7 @@ IndexedDB `keban` 库（扩展 origin，background 持有；单库、无账号�
 | store             | 内容     | 结构                                                                                                                                                      |
 | ----------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `subtitles`       | 字幕     | `{items:[{id,t,end?,text}], source, version}`；`id` 为 `sXXXX` 持久行号（ADR 0021），删行留缺口不复用                                                                        |
-| `video_documents` | 精读文稿 | `{segments:[{paragraph_id,title,content,source_segment_ids,start,end}], meta:{corrections_applied,unresolved_items,quality_report,prompt_version,model,subtitle_revision}, status}` |
+| `video_documents` | 精读文稿 | `{segments:[{paragraph_id,title,content,source_segment_ids,start,end,fallback?}], meta:{corrections_applied,unresolved_items,quality_report,prompt_version,model,subtitle_revision}, status}` |
 | `video_analysis`  | 核心纲要 | `{nodes:{one_sentence_summary,course_position,core_questions,argument_structure,key_concepts,key_judgments,misunderstanding_points,quality_report}, meta:{subtitle_revision,prompt_version,model,manually_edited}, status}` |
 | `corrections`     | 纠错账本 | `{videoKey, segmentId, before, after, originalText, correctedText, kind, origin, status(applied/confirmed/rejected), reason, time, createdAt}`                  |
 | `glossaries`      | 个人课程术语表 | `{courseKey, entries:[{id, term, aliases, explanation, evidence, source(course_public/model/user), status(suggested/confirmed/rejected)}], updatedAt}` |
