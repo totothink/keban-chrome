@@ -118,7 +118,7 @@
 
   // ---------- 字幕接口 x/v2/subtitle/web/view（protobuf 响应 + 混淆 URL） ----------
   const SUBTITLE_URL_PREFIXES = [
-    ['nP](wOFRvU.+<fjS{jn-!$D|Dz&",zT`', '=CFxYRn{.y|uVyO$uh&sikph?N.ilF/`'],
+    ['nP](wOFRvU.+<fjS{jn-!$D|Dz&",zT`', "=CFxYRn{.y|uVyO$uh&sikph?N.ilF/`"],
     ['Bn"q~|albg@]Go~ACgyDvKnd+)_D}^&J?', "Cu~L!xs~f^&r@'vh=q]q{eeng*sEg^kp#J"],
   ];
 

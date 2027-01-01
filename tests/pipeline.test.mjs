@@ -210,7 +210,12 @@ test("精读文稿尾部补全（模型漏掉末尾字幕时单独补生成）",
     }
     return JSON.stringify({
       paragraphs: [
-        { paragraph_id: "p001", title: "前半段", content: "内容", source_segment_ids: ids.slice(0, Math.floor(ids.length / 2)) },
+        {
+          paragraph_id: "p001",
+          title: "前半段",
+          content: "内容",
+          source_segment_ids: ids.slice(0, Math.floor(ids.length / 2)),
+        },
       ],
       corrections_applied: [],
       unresolved_items: [],
@@ -678,7 +683,10 @@ test("分集纲要（基于精读文稿 + 课程目录，树结构）", async ()
     nodes.every((n) => n.paragraph_ids.length && n.paragraph_ids.every((id) => docIds.has(id))),
     "paragraph_ids 全部存在",
   );
-  assert.ok(nodes.every((n) => Array.isArray(n.children)), "children 为数组");
+  assert.ok(
+    nodes.every((n) => Array.isArray(n.children)),
+    "children 为数组",
+  );
   assert.ok(outline.course_position && outline.course_position.source_type === "catalog_inferred");
   assert.ok(Array.isArray(outline.omitted_paragraphs) && Array.isArray(outline.unresolved));
 });
@@ -804,7 +812,10 @@ test("超长文稿纲要分块生成并合并（> 60000 字符）", async () => 
     const outline = await P.generateOutline("测试", huge, "测试课程");
     assert.ok(calls >= 2, "超长文稿分块多次调用");
     assert.ok(outline.sections.length >= huge.length, "分块纲要合并后节点保留");
-    assert.ok(outline.sections.every((n) => /^n\d{3}$/.test(n.node_id)), "合并后统一重编号");
+    assert.ok(
+      outline.sections.every((n) => /^n\d{3}$/.test(n.node_id)),
+      "合并后统一重编号",
+    );
   } finally {
     win.kebanLLM.chat = orig;
   }
@@ -970,8 +981,24 @@ test("漏句疑似区间与术语表匹配", () => {
 
 test("纠错撤销后按账本重建字幕行", () => {
   const records = [
-    { segmentId: "s0002", before: "莱茵豹上发表", after: "莱茵报上发表", originalText: "莱茵豹", correctedText: "莱茵报", origin: "model", status: "applied" },
-    { segmentId: "s0002", before: "莱茵报上发表", after: "莱茵报上刊登", originalText: "发表", correctedText: "刊登", origin: "model", status: "applied" },
+    {
+      segmentId: "s0002",
+      before: "莱茵豹上发表",
+      after: "莱茵报上发表",
+      originalText: "莱茵豹",
+      correctedText: "莱茵报",
+      origin: "model",
+      status: "applied",
+    },
+    {
+      segmentId: "s0002",
+      before: "莱茵报上发表",
+      after: "莱茵报上刊登",
+      originalText: "发表",
+      correctedText: "刊登",
+      origin: "model",
+      status: "applied",
+    },
   ];
   assert.equal(P.rebuildSegmentText(records[0].before, records), "莱茵报上刊登");
   const rejected = [{ ...records[0], status: "rejected" }, records[1]];

@@ -11,13 +11,7 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
-  "permissions": [
-    "storage",
-    "unlimitedStorage",
-    "sidePanel",
-    "tabs",
-    "scripting"
-  ],
+  "permissions": ["storage", "unlimitedStorage", "sidePanel", "tabs", "scripting"],
   "host_permissions": [
     "https://*.bilibili.com/*",
     "https://*.hdslb.com/*",
@@ -34,19 +28,8 @@
   },
   "content_scripts": [
     {
-      "matches": [
-        "https://*.bilibili.com/*"
-      ],
-      "js": [
-        "db.js",
-        "llm.js",
-        "prompts.js",
-        "pipeline.js",
-        "sync.js",
-        "cloud.js",
-        "bili.js",
-        "content.js"
-      ],
+      "matches": ["https://*.bilibili.com/*"],
+      "js": ["db.js", "llm.js", "prompts.js", "pipeline.js", "sync.js", "cloud.js", "bili.js", "content.js"],
       "run_at": "document_idle"
     }
   ],

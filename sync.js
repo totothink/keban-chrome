@@ -25,7 +25,8 @@
   // 本地记录 → 上传/哈希用的内容载荷（与云端 content 同形）
   function localPayload(type, row) {
     if (!row) return null;
-    if (type === "subtitle") return row.items?.length ? { items: row.items, source: row.source || "platform_ai" } : null;
+    if (type === "subtitle")
+      return row.items?.length ? { items: row.items, source: row.source || "platform_ai" } : null;
     if (type === "document") return row.segments?.length ? { segments: row.segments, meta: row.meta || {} } : null;
     if (type === "outline") return row.nodes && !Array.isArray(row.nodes) ? row.nodes : null;
     return null;
@@ -34,9 +35,7 @@
   function normalizeOutline(content) {
     if (!content || typeof content !== "object" || Array.isArray(content)) return null;
     if (content.nodes !== undefined) {
-      return content.nodes && typeof content.nodes === "object" && !Array.isArray(content.nodes)
-        ? content.nodes
-        : null;
+      return content.nodes && typeof content.nodes === "object" && !Array.isArray(content.nodes) ? content.nodes : null;
     }
     if ("sections" in content || "argument_structure" in content || "one_sentence_summary" in content) return content;
     return null;
@@ -44,8 +43,10 @@
 
   function cloudPayload(type, content) {
     if (!content || typeof content !== "object") return null;
-    if (type === "subtitle") return content.items?.length ? { items: content.items, source: content.source || "platform_ai" } : null;
-    if (type === "document") return content.segments?.length ? { segments: content.segments, meta: content.meta || {} } : null;
+    if (type === "subtitle")
+      return content.items?.length ? { items: content.items, source: content.source || "platform_ai" } : null;
+    if (type === "document")
+      return content.segments?.length ? { segments: content.segments, meta: content.meta || {} } : null;
     if (type === "outline") return normalizeOutline(content);
     return null;
   }

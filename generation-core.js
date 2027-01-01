@@ -17,6 +17,11 @@
     return [u.kind || "asr", ids, String(u.original_text || "").trim()].join("|");
   }
 
+  function outlineUnresolvedKey(u) {
+    const ids = (Array.isArray(u.paragraph_ids) ? u.paragraph_ids : []).slice().sort().join(",");
+    return [u.kind || "other", ids, String(u.text || "").trim()].join("|");
+  }
+
   async function autoSyncEnabled() {
     const { keban_auto_sync } = await chrome.storage.local.get("keban_auto_sync");
     return keban_auto_sync !== false;
@@ -143,7 +148,10 @@
     const applied = G.kebanPipeline.applyModelCorrections(sub.items, meta.corrections_applied || [], rejected);
     for (const r of applied.records) {
       if (r.origin === "glossary" && !r.glossaryId) {
-        const hit = glossaryEntryForCorrection(glossaryEntries, { originalText: r.originalText, correctedText: r.correctedText });
+        const hit = glossaryEntryForCorrection(glossaryEntries, {
+          originalText: r.originalText,
+          correctedText: r.correctedText,
+        });
         if (hit) r.glossaryId = hit.id;
       }
     }
@@ -216,7 +224,18 @@
       currentCid: info.cid,
       onProgress,
     });
-    if (snapshot) await db.savePrevious(key);
+    const prevOutline = await db.getAnalysis(key);
+    const hasPrevOutline = !!(prevOutline?.nodes && !Array.isArray(prevOutline.nodes));
+    if (snapshot && hasPrevOutline) await db.savePrevious(key);
+    const handled = new Map();
+    for (const u of prevOutline?.nodes?.unresolved || []) {
+      if (u && (u.status === "resolved" || u.status === "dismissed")) {
+        handled.set(outlineUnresolvedKey(u), u.status);
+      }
+    }
+    nodes.unresolved = (nodes.unresolved || []).map((u) =>
+      handled.has(outlineUnresolvedKey(u)) ? { ...u, status: handled.get(outlineUnresolvedKey(u)) } : u,
+    );
     await db.saveOutlineGeneration(key, {
       outline: {
         nodes,

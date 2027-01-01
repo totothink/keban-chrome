@@ -1,4 +1,4 @@
-// 课伴内容管线（ADR 0001）：字幕清洗 → 分块 → 精读文稿 → 核心纲要 → 课程纲要
+// 课伴内容管线（ADR 0001/0023）：字幕清洗 → 分单元 → 精读文稿 → 核心纲要 → 课程纲要
 // 程序侧控制：segment_id 溯源、时间戳程序反查、引用校验、纠错分层（LLM 推断）、长视频分块
 (() => {
   const FILLERS = ["那么", "当然", "就是说", "嗯", "啊", "呃", "对吧", "所以说", "然后"];
@@ -652,9 +652,7 @@
     const cp = json.course_position;
     if (cp && typeof cp.position === "string" && cp.position.trim()) {
       const rel = (arr) =>
-        Array.isArray(arr)
-          ? arr.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())
-          : [];
+        Array.isArray(arr) ? arr.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()) : [];
       let sourceType = cp.source_type === "explicit" ? "explicit" : "catalog_inferred";
       let pids = sourceType === "explicit" ? validIds(cp.paragraph_ids) : [];
       if (sourceType === "explicit" && !pids) {
@@ -1009,12 +1007,9 @@
   }
 
   G.kebanPipeline = {
-    cleanText,
     reflowParagraphs,
     planUnits,
     parseSubtitleText,
-    buildSegmentIndex,
-    resolveTimeRange,
     generateDocument,
     regenerateSegment,
     generateOutline,

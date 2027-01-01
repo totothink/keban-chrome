@@ -1,7 +1,6 @@
 /* global importScripts */
 // 课伴 service worker：工具栏图标 / 内容脚本按需注入 / 云端 API 代理 / 扩展 origin 本地库 / 后台生成任务（ADR 0015/0016/0017/0020）
 importScripts("db-core.js", "prompts.js", "llm.js", "pipeline.js", "generation-core.js");
-console.log("keban background v0.5 loaded");
 // 旧版本曾把 openPanelOnActionClick 设为 true（会吞掉 action.onClicked）；显式关掉，保证图标点击走下面的监听
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
 // 内容脚本自动检测 / 注入：扩展重载、新装后已打开的 B 站页面等场景（按 tab 去重，避免重复注入）
@@ -188,7 +187,9 @@ async function runGenerationJob(payload, initialJob) {
     }
     await jobChain;
     await self.kebanDBCore.deleteJob(payload.videoKey);
-    chrome.runtime.sendMessage({ type: "KEBAN_GEN_DONE", videoKey: payload.videoKey, mode: payload.mode }).catch(() => {});
+    chrome.runtime
+      .sendMessage({ type: "KEBAN_GEN_DONE", videoKey: payload.videoKey, mode: payload.mode })
+      .catch(() => {});
     notifyTabsGenDone(payload.videoKey);
   } catch (e) {
     const err = e?.message || String(e);
@@ -200,7 +201,6 @@ async function runGenerationJob(payload, initialJob) {
     clearInterval(keepAlive);
   }
 }
-
 
 // 首次安装：生成匿名标识并上报 install 事件（72 小时激活率的分母）
 chrome.runtime.onInstalled.addListener(async (details) => {
@@ -313,4 +313,3 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   return false;
 });
-

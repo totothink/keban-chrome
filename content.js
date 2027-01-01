@@ -153,7 +153,8 @@
     // 分集标题：用当前 cid 匹配分集列表（h1 是课程总标题，不能直接用）
     const page = pages.find((x) => String(x.cid) === String(cid));
     const part = page?.part || null;
-    const title = data.title || document.querySelector("h1")?.textContent?.trim() || document.title.split("_")[0] || bvid;
+    const title =
+      data.title || document.querySelector("h1")?.textContent?.trim() || document.title.split("_")[0] || bvid;
     // 自动归课元数据：合集（season:{id}）优先，其次多分P（multi:{bvid}）
     const season = data.ugc_season;
     const seasonTitles = season?.id ? await getSeasonTitleMap(season, data.owner?.mid) : null;
@@ -382,7 +383,9 @@
     });
     for (let attempt = 0; attempt < 8; attempt++) {
       try {
-        const resp = await fetch(`https://api.bilibili.com/x/v2/subtitle/web/view?${params}`, { credentials: "include" });
+        const resp = await fetch(`https://api.bilibili.com/x/v2/subtitle/web/view?${params}`, {
+          credentials: "include",
+        });
         if (resp.ok) {
           const subs = window.kebanBili.parseSubtitleView(await resp.arrayBuffer());
           const zh = pickChineseSubtitle(subs);
@@ -432,7 +435,13 @@
   function getPlayerState() {
     const v = document.querySelector("video");
     if (!v) return { ok: false, error: "no video element" };
-    return { ok: true, currentTime: v.currentTime, duration: v.duration || 0, playing: !v.paused, playbackRate: v.playbackRate || 1 };
+    return {
+      ok: true,
+      currentTime: v.currentTime,
+      duration: v.duration || 0,
+      playing: !v.paused,
+      playbackRate: v.playbackRate || 1,
+    };
   }
   function seekTo(time) {
     const v = document.querySelector("video");
@@ -643,8 +652,16 @@
   }
 
   function normalizeAliases(input, term) {
-    const list = Array.isArray(input) ? input.map(String) : typeof input === "string" ? input.split(/[,，、;；\n]/) : [];
-    const seen = new Set([String(term || "").trim().toLowerCase()]);
+    const list = Array.isArray(input)
+      ? input.map(String)
+      : typeof input === "string"
+        ? input.split(/[,，、;；\n]/)
+        : [];
+    const seen = new Set([
+      String(term || "")
+        .trim()
+        .toLowerCase(),
+    ]);
     const out = [];
     for (const raw of list) {
       const a = String(raw || "").trim();
@@ -664,7 +681,15 @@
     const cleanTerm = String(term || "").trim();
     if (!cleanTerm) throw new Error("术语不能为空");
     const lower = cleanTerm.toLowerCase();
-    if (entries.some((e) => e.id !== id && String(e.term || "").trim().toLowerCase() === lower)) {
+    if (
+      entries.some(
+        (e) =>
+          e.id !== id &&
+          String(e.term || "")
+            .trim()
+            .toLowerCase() === lower,
+      )
+    ) {
       throw new Error("术语已存在");
     }
     const cleanAliases = normalizeAliases(aliases, cleanTerm);
@@ -921,7 +946,9 @@
     const doc = await window.kebanDB.getDocument(key);
     const all = await window.kebanDB.listCorrections(key);
     const superseded = all
-      .filter((r) => r.segmentId === segId && r.origin !== "user" && (r.status === "applied" || r.status === "confirmed"))
+      .filter(
+        (r) => r.segmentId === segId && r.origin !== "user" && (r.status === "applied" || r.status === "confirmed"),
+      )
       .map((r) => ({ ...r, status: "rejected", updatedAt: Date.now() }));
     const items = sub.items.map((x, i) => (i === index ? { ...x, text: nextText } : x));
     await window.kebanDB.saveUserEdit(
@@ -1077,6 +1104,26 @@
     return { ok: true, nodes, manuallyEdited: true };
   }
 
+  async function resolveOutlineUnresolved(uid, status = "resolved") {
+    const nextStatus = ["pending", "resolved", "dismissed"].includes(status) ? status : "resolved";
+    const info = await getPageInfo();
+    if (!info.ok) throw new Error(info.error || "未识别视频");
+    const key = videoKey(info);
+    const cur = await window.kebanDB.getAnalysis(key);
+    if (!cur?.nodes) throw new Error("当前纲要不存在");
+    const list = Array.isArray(cur.nodes.unresolved) ? cur.nodes.unresolved : [];
+    const nodes = {
+      ...cur.nodes,
+      unresolved: list.map((u, i) => {
+        const curUid = u.uid || "u" + String(i + 1).padStart(3, "0");
+        const item = u.uid ? u : { ...u, uid: curUid };
+        return curUid === uid ? { ...item, status: nextStatus } : item;
+      }),
+    };
+    await window.kebanDB.updateOutline(key, { nodes });
+    return { ok: true, nodes };
+  }
+
   async function updateSubtitleSuspect(id, status) {
     const info = await getPageInfo();
     if (!info.ok) throw new Error(info.error || "未识别视频");
@@ -1088,7 +1135,8 @@
     );
     let qualityStatus = "ready";
     if (suspects.some((s) => s.status === "missing")) qualityStatus = "need_retranscribe";
-    else if (suspects.length && suspects.every((s) => s.status === "ok" || s.status === "missing")) qualityStatus = "confirmed_ok";
+    else if (suspects.length && suspects.every((s) => s.status === "ok" || s.status === "missing"))
+      qualityStatus = "confirmed_ok";
     else if (suspects.some((s) => s.status !== "ok")) qualityStatus = "suspect";
     await window.kebanDB.updateSubtitleMeta(key, { suspects, qualityStatus });
     return { ok: true, qualityStatus, suspects };
@@ -1319,10 +1367,16 @@
           if (window.kebanCloud && (await autoSyncEnabled())) {
             const { keban_token } = await chrome.storage.local.get("keban_token");
             if (keban_token) {
-              const priv = await window.kebanCloud.cloudApi("GET", `/keban/videos/${info.bvid}/${info.cid}`, null, true);
+              const priv = await window.kebanCloud.cloudApi(
+                "GET",
+                `/keban/videos/${info.bvid}/${info.cid}`,
+                null,
+                true,
+              );
               const contents = priv?.ok && priv.status === 200 ? priv.data?.contents : null;
               const hasAny =
-                contents && ITEM_TYPES.some((t) => contents[t] && window.kebanSync.cloudPayload(t, contents[t].content));
+                contents &&
+                ITEM_TYPES.some((t) => contents[t] && window.kebanSync.cloudPayload(t, contents[t].content));
               if (hasAny) {
                 await saveCourseMetaFor(info, { study: true });
                 return sendResponse({ ok: true, confirmed: true, key, fromPrivateCloud: true });
@@ -1415,7 +1469,15 @@
               paragraphId = seg.paragraph_id || null;
               paragraphTitle = seg.title || null;
             }
-            await window.kebanDB.saveShot({ videoKey: key, time, paragraphId, paragraphTitle, image, width: w, height: h });
+            await window.kebanDB.saveShot({
+              videoKey: key,
+              time,
+              paragraphId,
+              paragraphTitle,
+              image,
+              width: w,
+              height: h,
+            });
             return sendResponse({ ok: true, shots: await window.kebanDB.listShots(key) });
           } catch (e) {
             return sendResponse({ ok: false, error: "截屏失败：" + (e?.message || e) });
@@ -1495,11 +1557,19 @@
               if (items.length) {
                 let saved = items;
                 if (window.kebanDB) {
-                  saved = await window.kebanDB.saveSubtitle(key, sub.content.source || "platform_ai", items, !!cloud.fromPublic, info.part, !cloud.fromPublic, {
-                    qualityStatus: "ready",
-                    suspects: [],
-                    version: sub.version,
-                  });
+                  saved = await window.kebanDB.saveSubtitle(
+                    key,
+                    sub.content.source || "platform_ai",
+                    items,
+                    !!cloud.fromPublic,
+                    info.part,
+                    !cloud.fromPublic,
+                    {
+                      qualityStatus: "ready",
+                      suspects: [],
+                      version: sub.version,
+                    },
+                  );
                   if (!cloud.fromPublic) await confirmCloudItem(key, "subtitle", sub.version, sub.content);
                   await saveCourseMetaFor(info);
                 }
@@ -1547,6 +1617,10 @@
           if (doc && doc.segments && doc.segments.length) {
             if (window.kebanDB) await window.kebanDB.backfillTitle(key, info.part);
             const sub = window.kebanDB && (await window.kebanDB.getSubtitle(key));
+            const prev = window.kebanDB && (await window.kebanDB.getPrevious(key));
+            const curOutline = window.kebanDB && (await window.kebanDB.getAnalysis(key));
+            const curHasOutline = !!(curOutline?.nodes && !Array.isArray(curOutline.nodes));
+            const prevHasOutline = !!(prev && prev.outline);
             return sendResponse({
               ok: true,
               segments: doc.segments,
@@ -1557,10 +1631,11 @@
               basedOnUnconfirmed: !!doc.meta?.based_on_unconfirmed_subtitle,
               manuallyEdited:
                 !!doc.locallyEdited ||
-                (!doc.fromPublic && !!(doc.meta?.manually_edited || doc.meta?.manually_edited_title || doc.meta?.manually_edited_body)),
+                (!doc.fromPublic &&
+                  !!(doc.meta?.manually_edited || doc.meta?.manually_edited_title || doc.meta?.manually_edited_body)),
               corrections: await window.kebanDB.listCorrections(key),
               unresolved: withUnresolvedUids(doc.meta?.unresolved_items || []),
-              hasPrevious: !!(await window.kebanDB.getPrevious(key)),
+              hasPrevious: !!(prev && prev.document && (prevHasOutline || !curHasOutline)),
             });
           }
           if (window.kebanCloud) {
@@ -1610,13 +1685,14 @@
           const a = window.kebanDB && (await window.kebanDB.getAnalysis(key));
           if (a && a.nodes && !Array.isArray(a.nodes)) {
             if (window.kebanDB) await window.kebanDB.backfillTitle(key, info.part);
+            const prev = window.kebanDB && (await window.kebanDB.getPrevious(key));
             return sendResponse({
               ok: true,
               nodes: a.nodes,
               fromPublic: !!a.fromPublic,
               stale: a.status === "stale",
               manuallyEdited: !!(a.meta && a.meta.manually_edited),
-              hasPrevious: !!(await window.kebanDB.getPrevious(key)),
+              hasPrevious: !!(prev && prev.outline),
             });
           }
           if (window.kebanCloud) {
@@ -1627,11 +1703,25 @@
             const nodes = normalizeOutlineContent(o?.content);
             if (nodes && !Array.isArray(nodes)) {
               if (window.kebanDB) {
-                await window.kebanDB.saveAnalysis(key, nodes, !!cloud.fromPublic, info.part, !cloud.fromPublic, null, o.version);
+                await window.kebanDB.saveAnalysis(
+                  key,
+                  nodes,
+                  !!cloud.fromPublic,
+                  info.part,
+                  !cloud.fromPublic,
+                  null,
+                  o.version,
+                );
                 if (!cloud.fromPublic) await confirmCloudItem(key, "outline", o.version, o.content);
                 await saveCourseMetaFor(info);
               }
-              return sendResponse({ ok: true, nodes, fromPublic: !!cloud.fromPublic, manuallyEdited: false, hasPrevious: false });
+              return sendResponse({
+                ok: true,
+                nodes,
+                fromPublic: !!cloud.fromPublic,
+                manuallyEdited: false,
+                hasPrevious: false,
+              });
             }
           }
           return sendResponse({ ok: true, nodes: null, hasPrevious: false });
@@ -1647,10 +1737,18 @@
               const sub = await loadSubtitleForGeneration(info);
               if (!sub?.items?.length) return sendResponse({ ok: false, error: "无字幕，无法生成" });
               if (!sub.record) {
-                await window.kebanDB.saveSubtitle(key, sub.source || "platform_ai", sub.items, false, info.part, false, {
-                  qualityStatus: "ready",
-                  suspects: [],
-                });
+                await window.kebanDB.saveSubtitle(
+                  key,
+                  sub.source || "platform_ai",
+                  sub.items,
+                  false,
+                  info.part,
+                  false,
+                  {
+                    qualityStatus: "ready",
+                    suspects: [],
+                  },
+                );
               }
             }
             const bundle = courseBundle(info);
@@ -1698,7 +1796,8 @@
           const info = await getPageInfo();
           if (!info.ok) return sendResponse(info);
           if (!window.kebanCloud || !window.kebanDB) return sendResponse({ ok: false });
-          if (!(await autoSyncEnabled())) return sendResponse({ ok: true, disabled: true, updateTypes: [], conflictTypes: [] });
+          if (!(await autoSyncEnabled()))
+            return sendResponse({ ok: true, disabled: true, updateTypes: [], conflictTypes: [] });
           const key = videoKey(info);
           const snap = await fetchCloudSnapshot(info.bvid, info.cid);
           if (!snap.ok) return sendResponse({ ok: false, status: snap.status });
@@ -1845,6 +1944,13 @@
             return sendResponse({ ok: false, error: e.message });
           }
         }
+        case "RESOLVE_OUTLINE_UNRESOLVED": {
+          try {
+            return sendResponse(await resolveOutlineUnresolved(msg.uid, msg.status));
+          } catch (e) {
+            return sendResponse({ ok: false, error: e.message });
+          }
+        }
         case "GET_GLOSSARY": {
           try {
             const info = await getPageInfo();
@@ -1938,7 +2044,13 @@
             }
             subsCache = items;
             setOverlayItems(items, key);
-            return sendResponse({ ok: true, subtitles: items, source: "user_upload", qualityStatus: "ready", suspects: [] });
+            return sendResponse({
+              ok: true,
+              subtitles: items,
+              source: "user_upload",
+              qualityStatus: "ready",
+              suspects: [],
+            });
           } catch (e) {
             return sendResponse({ ok: false, error: "字幕上传失败: " + e.message });
           }
@@ -1988,7 +2100,8 @@
     if (!contextAlive()) return;
     try {
       const { [DIRTY_KEY]: dirty = [] } = await chrome.storage.local.get(DIRTY_KEY);
-      if (dirty.includes(videoKey)) await chrome.storage.local.set({ [DIRTY_KEY]: dirty.filter((k) => k !== videoKey) });
+      if (dirty.includes(videoKey))
+        await chrome.storage.local.set({ [DIRTY_KEY]: dirty.filter((k) => k !== videoKey) });
     } catch (e) {
       if (!ignoreInvalidated(e)) throw e;
     }

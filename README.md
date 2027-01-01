@@ -30,11 +30,11 @@ LLM 调用为 BYOK（自带 Key，OpenAI 兼容接口），Key **仅保存在本
 1. 打开设置页：`chrome://extensions` → 「课伴」卡片 → **详细信息** → **扩展程序选项**（或右键工具栏图标 → 选项）
 2. 按需填写：
 
-| 字段 | 说明 |
-| --- | --- |
-| API Key（必填） | OpenAI 兼容接口的密钥。默认对接 DeepSeek（`api.deepseek.com`），到 [platform.deepseek.com](https://platform.deepseek.com) 注册后在「API Keys」页面创建（格式 `sk-...`） |
-| Base URL（可选） | 兼容 OpenAI 的网关地址，不填默认 `https://api.deepseek.com` |
-| 模型（可选） | 模型名，不填默认 `deepseek-flash` |
+| 字段             | 说明                                                                                                                                                                    |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| API Key（必填）  | OpenAI 兼容接口的密钥。默认对接 DeepSeek（`api.deepseek.com`），到 [platform.deepseek.com](https://platform.deepseek.com) 注册后在「API Keys」页面创建（格式 `sk-...`） |
+| Base URL（可选） | 兼容 OpenAI 的网关地址，不填默认 `https://api.deepseek.com`                                                                                                             |
+| 模型（可选）     | 模型名，不填默认 `deepseek-flash`                                                                                                                                       |
 
 3. 点**保存**，状态栏出现「已保存」即生效
 
@@ -50,15 +50,15 @@ LLM 调用为 BYOK（自带 Key，OpenAI 兼容接口），Key **仅保存在本
 
 扩展经 background 代理调用（JWT 存 `chrome.storage.local`，需登录接口带 `Authorization: Bearer <token>`）：
 
-| 接口 | 用途 |
-| --- | --- |
-| `POST /api/v1/auth/send_code` | 发送邮箱验证码（`purpose=login`） |
-| `POST /api/v1/auth/login` | 邮箱 + 密码登录 |
-| `POST /api/v1/auth/login_code` | 邮箱 + 验证码登录（未注册邮箱自动创建账号） |
-| `GET /api/v1/keban/videos/{bvid}/{cid}` | 拉取云端私人内容（需登录） |
-| `POST /api/v1/keban/videos/{bvid}/{cid}` | 上传/覆盖云端内容（需登录）；body：`version`、`title`、`page`、`series_id`、`course_title`、`sort_order`、`cover_url`、`contents`、`confirm` |
-| `POST /api/v1/keban/series/sync` | 上报分P/合集元数据，云端未归课视频自动归入课程（需登录） |
-| `GET /api/v1/keban/public/{bvid}/{cid}?types=subtitle,document,outline` | 拉取云端公开版（免登录） |
+| 接口                                                                    | 用途                                                                                                                                         |
+| ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/auth/send_code`                                           | 发送邮箱验证码（`purpose=login`）                                                                                                            |
+| `POST /api/v1/auth/login`                                               | 邮箱 + 密码登录                                                                                                                              |
+| `POST /api/v1/auth/login_code`                                          | 邮箱 + 验证码登录（未注册邮箱自动创建账号）                                                                                                  |
+| `GET /api/v1/keban/videos/{bvid}/{cid}`                                 | 拉取云端私人内容（需登录）                                                                                                                   |
+| `POST /api/v1/keban/videos/{bvid}/{cid}`                                | 上传/覆盖云端内容（需登录）；body：`version`、`title`、`page`、`series_id`、`course_title`、`sort_order`、`cover_url`、`contents`、`confirm` |
+| `POST /api/v1/keban/series/sync`                                        | 上报分P/合集元数据，云端未归课视频自动归入课程（需登录）                                                                                     |
+| `GET /api/v1/keban/public/{bvid}/{cid}?types=subtitle,document,outline` | 拉取云端公开版（免登录）                                                                                                                     |
 
 ## 目录结构
 
@@ -109,15 +109,15 @@ npm run pack       # 打包发布 zip 到 dist/（含 SHA256）
 
 IndexedDB `keban` 库（扩展 origin，background 持有；单库、无账号槽位；当前态，不保留历史版本；`meta` store 记 `legacyMigrated` / `schemaVersion` / `synced_owner`）：
 
-| store             | 内容     | 结构                                                                                                                                                      |
-| ----------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `subtitles`       | 字幕     | `{items:[{id,t,end?,text}], source, version}`；`id` 为 `sXXXX` 持久行号（ADR 0021），删行留缺口不复用                                                                        |
-| `video_documents` | 精读文稿 | `{segments:[{paragraph_id,title,content,source_segment_ids,start,end,fallback?}], meta:{corrections_applied,unresolved_items,quality_report,prompt_version,model,subtitle_revision}, status}` |
-| `video_analysis`  | 核心纲要 | `{nodes:{one_sentence_summary,course_position,core_questions,argument_structure,key_concepts,key_judgments,misunderstanding_points,quality_report}, meta:{subtitle_revision,prompt_version,model,manually_edited}, status}` |
-| `corrections`     | 纠错账本 | `{videoKey, segmentId, before, after, originalText, correctedText, kind, origin, status(applied/confirmed/rejected), reason, time, createdAt}`                  |
-| `glossaries`      | 个人课程术语表 | `{courseKey, entries:[{id, term, aliases, explanation, evidence, source(course_public/model/user), status(suggested/confirmed/rejected)}], updatedAt}` |
-| `courses`         | 本地课程元数据 | `{courseKey(seriesId 或 bvid), platform, seriesId, title, author, cover, studiedAt, updatedAt}` |
-| `episodes`        | 课程目录与归属 | `{videoKey, courseKey, bvid, cid, title, page, order}`；索引 `courseKey` |
-| `notes`           | 本集笔记 | `{videoKey, kind(question/keypoint/thought), quote, text, paragraphId, paragraphTitle, time, status, createdAt, updatedAt}`；索引 `videoKey` |
+| store             | 内容           | 结构                                                                                                                                                                                                                        |
+| ----------------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `subtitles`       | 字幕           | `{items:[{id,t,end?,text}], source, version}`；`id` 为 `sXXXX` 持久行号（ADR 0021），删行留缺口不复用                                                                                                                       |
+| `video_documents` | 精读文稿       | `{segments:[{paragraph_id,title,content,source_segment_ids,start,end,fallback?}], meta:{corrections_applied,unresolved_items,quality_report,prompt_version,model,subtitle_revision}, status}`                               |
+| `video_analysis`  | 核心纲要       | `{nodes:{one_sentence_summary,course_position,core_questions,argument_structure,key_concepts,key_judgments,misunderstanding_points,quality_report}, meta:{subtitle_revision,prompt_version,model,manually_edited}, status}` |
+| `corrections`     | 纠错账本       | `{videoKey, segmentId, before, after, originalText, correctedText, kind, origin, status(applied/confirmed/rejected), reason, time, createdAt}`                                                                              |
+| `glossaries`      | 个人课程术语表 | `{courseKey, entries:[{id, term, aliases, explanation, evidence, source(course_public/model/user), status(suggested/confirmed/rejected)}], updatedAt}`                                                                      |
+| `courses`         | 本地课程元数据 | `{courseKey(seriesId 或 bvid), platform, seriesId, title, author, cover, studiedAt, updatedAt}`                                                                                                                             |
+| `episodes`        | 课程目录与归属 | `{videoKey, courseKey, bvid, cid, title, page, order}`；索引 `courseKey`                                                                                                                                                    |
+| `notes`           | 本集笔记       | `{videoKey, kind(question/keypoint/thought), quote, text, paragraphId, paragraphTitle, time, status, createdAt, updatedAt}`；索引 `videoKey`                                                                                |
 
 字幕变更（改字 / 删行 / 整份替换）后当前文稿/纲要标记 `status=stale`；重新生成成功才整体替换当前内容。字幕行可删除（行上「删除」或改字清空），其 `id` 不复用，旧文稿/纠错对它的引用成为悬挂引用、查询时忽略。

@@ -1497,9 +1497,7 @@
         const st = t.objectStore(name);
         for (const row of collapsed[name]) {
           if (name === STORES.subtitles && Array.isArray(row.items)) {
-            const items = row.items.every((x) => x && x.id)
-              ? row.items
-              : assignLegacySubtitleIds(row.items);
+            const items = row.items.every((x) => x && x.id) ? row.items : assignLegacySubtitleIds(row.items);
             st.put({ ...row, items });
           } else {
             st.put(row);

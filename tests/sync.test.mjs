@@ -67,7 +67,13 @@ test("decide：基准版本判断矩阵", () => {
 
 test("decide：无基准（从未同步）时按内容是否一致区分确认与冲突", () => {
   // 旧数据首次同步：本地云端相同 → confirm
-  assert.equal(S.decide({ localHash: "H1", baseVersion: 0, baseHash: null, cloudVersion: 7, cloudHash: "H1" }), "confirm");
+  assert.equal(
+    S.decide({ localHash: "H1", baseVersion: 0, baseHash: null, cloudVersion: 7, cloudHash: "H1" }),
+    "confirm",
+  );
   // 本地云端不同 → conflict
-  assert.equal(S.decide({ localHash: "H2", baseVersion: 0, baseHash: null, cloudVersion: 7, cloudHash: "H1" }), "conflict");
+  assert.equal(
+    S.decide({ localHash: "H2", baseVersion: 0, baseHash: null, cloudVersion: 7, cloudHash: "H1" }),
+    "conflict",
+  );
 });
