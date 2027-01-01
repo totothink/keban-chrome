@@ -660,6 +660,29 @@ test("存疑条目带 kind：缺省按 asr，glossary 保留 glossary_id，conce
   }
 });
 
+test("短视频整个单元持续失败也走兜底，不被片尾豁免静默跳过", async () => {
+  const orig = win.kebanLLM.chat;
+  win.kebanLLM.chat = async (system) => {
+    if (system.includes("任务：字幕纠错与术语提取")) {
+      return JSON.stringify({ corrections_applied: [], unresolved_items: [], discipline_context: [] });
+    }
+    return "not json";
+  };
+  try {
+    const src = Array.from({ length: 10 }, (_, i) => ({
+      id: "s" + String(i + 1).padStart(4, "0"),
+      t: i * 2,
+      text: `第${i + 1}句字幕`,
+    }));
+    const doc = await P.generateDocument("测试", src, "测试课程");
+    const covered = new Set(doc.segments.flatMap((s) => s.source_segment_ids));
+    assert.equal(covered.size, 10, "全部字幕被兜底段覆盖");
+    assert.ok(doc.segments.length > 0 && doc.segments.every((s) => s.fallback === true), "走兜底段");
+  } finally {
+    win.kebanLLM.chat = orig;
+  }
+});
+
 test("分集纲要（基于精读文稿 + 课程目录，树结构）", async () => {
   const doc = await P.generateDocument("测试视频", items, COURSE);
   const outline = await P.generateOutline("测试视频", doc.segments, COURSE);

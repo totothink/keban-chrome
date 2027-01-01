@@ -347,6 +347,7 @@
       const left = res ? uncoveredRuns(span, res.paragraphs, res.skipped) : [span];
       for (const run of left) {
         const isDocTail =
+          !!res &&
           depth === 0 &&
           opts.allowTailSkip &&
           run[run.length - 1].id === span[span.length - 1].id &&
